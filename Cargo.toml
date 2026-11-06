@@ -1,7 +1,7 @@
 [workspace]
 resolver = "2"
-members = ["crates/journal", "crates/node", "crates/authority", "crates/federation", "crates/client", "crates/protocol", "crates/identity", "crates/state", "crates/events", "crates/flows", "crates/llm-gateway", "crates/terminal-runtime", "tests"]
-default-members = ["crates/journal", "crates/node", "crates/authority", "crates/federation", "crates/client", "crates/protocol", "crates/identity", "crates/state", "crates/events", "crates/flows", "crates/llm-gateway", "crates/terminal-runtime", "tests"]
+members = ["crates/journal", "crates/node", "crates/authority", "crates/federation", "crates/client", "crates/mcp", "crates/protocol", "crates/identity", "crates/state", "crates/events", "crates/flows", "crates/llm-gateway", "crates/terminal-runtime", "tests"]
+default-members = ["crates/journal", "crates/node", "crates/authority", "crates/federation", "crates/client", "crates/mcp", "crates/protocol", "crates/identity", "crates/state", "crates/events", "crates/flows", "crates/llm-gateway", "crates/terminal-runtime", "tests"]
 
 [workspace.package]
 version = "0.2.0"

@@ -19,18 +19,22 @@ allowed = {
     "events": {"state", "protocol", "node"},
     "flows": {"state", "protocol"},
     "llm-gateway": {"protocol"},
+    "mcp": {"protocol", "identity", "node", "client"},
     "client": {"events", "protocol", "identity", "state", "authority", "node"},
 }
 for name, permitted in allowed.items():
     manifest = tomllib.loads((root / "crates" / name / "Cargo.toml").read_text())
     dependencies = manifest["dependencies"]
     local = {key for key, value in dependencies.items() if isinstance(value, dict) and "path" in value}
+    if name == "mcp":
+        assert local == permitted, (name, "required dependency set", local)
     assert local <= permitted, (name, "forbidden dependency", local - permitted)
     for section in ("dependencies", "dev-dependencies", "build-dependencies"):
         for dependency, value in manifest.get(section, {}).items():
             if isinstance(value, dict) and "path" in value:
                 path = (root / "crates" / name / value["path"]).resolve()
                 assert name == "federation" or path != root / "crates" / "federation", (name, "lower layer depends on federation")
+                assert name == "mcp" or path != root / "crates" / "mcp", (name, "lower layer depends on mcp")
                 assert path.is_relative_to(root), (name, dependency, "dependency outside platform")
     if name in {"events", "client"}:
         assert set(manifest.get("features", {})) <= ({"documents", "rooms"} if name == "client" else {"documents"}), (name, "unsupported feature")
@@ -50,6 +54,8 @@ for package in metadata["packages"]:
     for dependency in package["dependencies"]:
         if dependency.get("path"):
             assert Path(dependency["path"]).resolve().is_relative_to(root), (package["name"], "dependency outside platform")
+            if layer is not None and layer != "mcp":
+                assert Path(dependency["path"]).resolve() != root / "crates" / "mcp", (package["name"], "lower layer depends on mcp")
             if layer is not None and layer != "federation":
                 assert Path(dependency["path"]).resolve() != root / "crates" / "federation", (package["name"], "lower layer depends on federation")
     assert all("bin" not in target["kind"] for target in package["targets"]), (package["name"], "executable in library workspace")

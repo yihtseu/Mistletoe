@@ -1,7 +1,7 @@
 //! Relay journal requests without loading or using the caller's private key.
 use crate::{Node, PeerId, Result, protocol::McpEnvelope};
 pub use authority::journal::*;
-use state::Domain;
+pub use state::Domain;
 
 /// Send through the caller-owned relay node and verify the authority response.
 pub async fn request_delegated<D: Domain>(

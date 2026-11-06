@@ -193,3 +193,50 @@ hooks. Raw authority protocols use their existing signature and permission check
 `shutdown` signals cancellation; `join` drains all service tasks and stops the node,
 returning the first task error. Enabled protocols are registered before `start`
 returns. Dropping the instance cancels its tasks.
+
+## MCP envelope gateway
+
+`federation-mcp` exposes the `mcp` library for signed-envelope authentication and
+relay forwarding. It depends directly on `protocol`, `identity`, `node`, and
+`client`, and has no HTTP framework dependency. The host owns its tool catalog,
+transport, endpoint configuration, and response presentation.
+
+Create a `mcp::Config` with the namespace, relay peer, registered `Principal`
+peers and operations allowlists, envelope and body limits, and replay capacity.
+Pass it with an `Arc<node::Node>` and one `Arc<dyn mcp::Audience>` per principal to
+`mcp::Gateway::new`. `DefaultAudience` maps configured local tools to the relay's
+`gateway` service and configured governance tools to a pinned `JournalTarget`
+using the namespace's journal protocol. Wrap it with an `Audience` implementation
+to select operations targets or supply another host policy. Unknown tools should
+return `AudienceTarget::Denied`.
+
+```rust,ignore
+let gateway = mcp::Gateway::new(config, relay_node, audiences)?;
+let verified = gateway.verify(
+    headers.iter().map(|(name, value)| (name.as_str(), value.as_bytes())),
+    &body,
+)?;
+let response = gateway.forward_ops(&verified, request).await?;
+```
+
+`verify` accepts header name/value byte pairs and the original JSON-RPC body.
+`Verified` exposes the principal index, original envelope, digest, and tool;
+`signed_arguments` checks the dispatched arguments, preserving omitted arguments
+and explicit empty objects. The verifier removes only transport `params._meta`,
+checks the caller, audience, signature, host time, digest, and nonce, and never
+evicts a live replay entry. `Gateway::verifier` shares the same cache with
+streaming transports that validate the header before buffering a bounded body.
+
+`forward_ops` and `forward_journal::<D>` build delegation internally, check that
+the typed request matches the signed tool arguments, dial the configured target,
+and use the shared clients. Journal forwarding verifies the pinned authority
+response. The domain bound is available as `client::journal::Domain`.
+`journal_snapshot::<D>` obtains an undelegated preparatory snapshot for
+a verified journal call, allowing the host to fetch identity history before a
+submission. Hosts retain the application-specific identity synchronization and
+result formatting.
+
+`mcp::Error::status_code()` returns 400 for missing or malformed input, 401 for
+signature, time, digest, or replay failures, 403 for caller, tool, target, or
+audience denial, 413 for size limits, and 503 for an unavailable or full replay
+cache. Transport errors return 502; business errors remain in service responses.

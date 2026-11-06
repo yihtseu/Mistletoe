@@ -1,0 +1,22 @@
+[package]
+name = "federation-mcp"
+version.workspace = true
+edition.workspace = true
+description = "Reusable signed-envelope MCP authentication and relay forwarding."
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "mcp"
+
+[dependencies]
+protocol = { package = "federation-protocol", version = "0.2.0", path = "../protocol" }
+identity = { package = "federation-identity", version = "0.2.0", path = "../identity" }
+node = { package = "federation-node", version = "0.2.0", path = "../node" }
+client = { package = "federation-client", version = "0.2.0", path = "../client" }
+serde_json = "1"
+thiserror = "2"
+
+[lints.rust]
+unsafe_code = "forbid"
