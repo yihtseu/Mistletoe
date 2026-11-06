@@ -8,14 +8,12 @@ publish = false
 consensus = ["authority/consensus"]
 
 [dependencies]
-league = { path = "../crates/league" }
 authority = { path = "../crates/authority" }
 journal = { path = "../crates/journal" }
 node = { path = "../crates/node" }
 client = { path = "../crates/client", features = ["documents"] }
 identity = { path = "../crates/identity" }
 state = { path = "../crates/state" }
-events = { path = "../crates/events" }
 protocol = { path = "../crates/protocol" }
 
 [dev-dependencies]

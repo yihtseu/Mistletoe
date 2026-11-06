@@ -531,9 +531,7 @@ version = "0.2.0"
 dependencies = [
  "authority",
  "events",
- "flows",
  "identity",
- "league",
  "node",
  "protocol",
  "serde",
@@ -941,7 +939,6 @@ version = "0.1.0"
 dependencies = [
  "authority",
  "identity",
- "league",
  "node",
  "protocol",
  "serde",
@@ -991,14 +988,10 @@ checksum = "1c66915cc5391097de7a2b0b972e8505aa33c0df401fd3a6811dbdb32881ba48"
 name = "flows"
 version = "0.1.0"
 dependencies = [
- "authority",
- "events",
- "identity",
  "protocol",
  "serde",
  "serde_json",
  "state",
- "tempfile",
 ]
 
 [[package]]
@@ -1826,18 +1819,6 @@ name = "lazy_static"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "20870f649af7073d53e38067b2a84312175d56ea15217e1b15bc83506ec50afb"
-
-[[package]]
-name = "league"
-version = "0.2.0"
-dependencies = [
- "identity",
- "protocol",
- "serde",
- "serde_json",
- "sha2 0.11.1",
- "state",
-]
 
 [[package]]
 name = "libc"
@@ -4117,11 +4098,9 @@ version = "0.2.0"
 dependencies = [
  "authority",
  "client",
- "events",
  "futures",
  "identity",
  "journal",
- "league",
  "node",
  "openraft",
  "protocol",

@@ -5,18 +5,10 @@ pub use identity::{Identity, PeerId};
 pub use node::{AddressProtocol, Multiaddr, Node, NodeConfig, ServiceId};
 pub use protocol::{self, Error, Result};
 pub use state::governance;
-#[cfg(feature = "game")]
-pub mod application;
 pub mod ops;
-#[cfg(feature = "game")]
-pub mod points;
 
 pub mod generic;
 pub mod rooms;
-
-// This LAN facade probes the game application; rooms and trust discovery are generic.
-#[cfg(feature = "game")]
-pub mod discovery;
 
 pub mod files;
 

@@ -4,11 +4,8 @@ version = "0.1.0"
 edition = "2024"
 publish = false
 [features]
-default = ["game"]
-game = ["dep:league"]
 documents = ["dep:node", "dep:tokio"]
 [dependencies]
-league = { path = "../league", optional = true }
 node = { path = "../node", optional = true }
 tokio = { version = "1", features = ["rt", "time", "sync", "fs"], optional = true }
 state = { path = "../state" }

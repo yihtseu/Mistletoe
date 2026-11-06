@@ -5,15 +5,10 @@ edition = "2024"
 publish = false
 
 [features]
-default = ["game"]
-# Preserve the existing application composition and its client facades by default.
-game = ["events/game", "dep:flows", "dep:league"]
 documents = ["events/documents"]
 
 [dependencies]
 events = { path = "../events", default-features = false }
-flows = { path = "../flows", optional = true }
-league = { path = "../league", optional = true }
 protocol = { path = "../protocol" }
 identity = { path = "../identity" }
 node = { path = "../node" }

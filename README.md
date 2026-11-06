@@ -4,7 +4,7 @@ A library-only Cargo workspace for JLUCraft identity, protocol, governance, netw
 
 ## Setup and structure
 
-The protocol schema is defined in `crates/protocol/src/lib.rs`. Libraries live in `crates/`; cross-library acceptance inputs live in `tests/`. Keep this checkout adjacent to its consumers: `federated-server`, `union-manager`, and `FollyLauncher`.
+The protocol schema is defined in `crates/protocol/src/lib.rs`. Libraries live in `crates/`; cross-library acceptance inputs live in `tests/`. `events` provides office records and `client` provides general native clients. Game composition lives in the service host. Keep this checkout adjacent to its consumers: `federated-server`, `union-manager`, and `FollyLauncher`.
 
 ## Validation
 
