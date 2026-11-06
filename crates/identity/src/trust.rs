@@ -5,6 +5,9 @@ pub use protocol::{
     TrustAction, TrustCheckpoint, TrustFounder, TrustGenesis, TrustRecord, TrustSignature,
 };
 use std::collections::{BTreeMap, BTreeSet};
+pub mod builder;
+pub use builder::{GenesisBuilder, RecordBuilder};
+
 const MAX_CHAIRS: usize = 128;
 const MAX_DEVICES: usize = 8;
 const MAX_EVIDENCE_TYPES: usize = 128;

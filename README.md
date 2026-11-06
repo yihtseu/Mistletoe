@@ -155,59 +155,143 @@ Run `python3 scripts/check-contracts.py` to verify all six cross-language mirror
 
 Read [AGENTS.md](AGENTS.md) before making changes.
 
-## 作为库使用
+## Using the federation library
 
-`federation` assembles a node, durable identity history, a trust view, a governance
-journal, and the enabled identity, governance, and event services. It defaults to
-`state::EmptyDomain`. Applications supply configuration and implement `state::Domain`
-for business transitions; no game crate is required.
+`federation::prelude` reexports `Namespace`, `TrustGenesis`, `Identity`,
+`NodeConfig`, `AccessPolicy`, `TrustState`, `Domain`, `EmptyDomain`, and the
+assembly and builder types. No game crate is required. Implement `Domain` for
+application transitions; the default is `EmptyDomain`.
+
+`identity::trust::GenesisBuilder` accepts an explicit namespace, founder peers,
+clubs, public keys, and a strict majority quorum. `build` returns the validated
+`TrustGenesis` and its pin. `RecordBuilder` accepts a locally replayed `TrustState`;
+`build` returns an unsigned record with that state's next sequence and previous
+head. Its named constructors cover device binding and revocation, permission
+grants, membership revocation, and manual member confirmation. `new` accepts any
+existing `TrustAction`. `sign` signs locally; `collect_signature` verifies and
+collects a `TrustSignature` produced on another device over the exact draft.
+`finish` verifies the complete record against replay rules without changing the
+input state. Missing device signatures and insufficient recovery quorum return
+errors. `require_quorum` additionally requires the current distinct chair quorum
+for any action. Other actions retain their existing authorization rules.
+Builders read no storage, environment, or global state.
+
+The following example is compiled as a `federation` doctest directly from this
+README. It creates two identities, constructs a pinned root, starts two nodes,
+registers a service and grants permission through signed identity records,
+synchronizes the second node, and submits a governance command.
 
 ```rust,no_run
-use federation::{Config, Federation, Identity, Result, Storage};
-use protocol::{Namespace, TrustGenesis};
+use federation::prelude::*;
+use protocol::TrustAction;
+use state::governance::Action;
 
-async fn run(identity: Identity, genesis: TrustGenesis, storage: Storage) -> Result<()> {
-    let mut genesis = genesis;
-    genesis.namespace = Namespace::new("acme", 1)?;
-    let config: Config = Config::new(identity, genesis, storage)?;
-    let federation = Federation::start(config).await?;
-    // Use federation.node(), trust_view(), and journal() in business hooks.
-    tokio::signal::ctrl_c().await?;
-    federation.shutdown().await?;
-    federation.join().await
+# async fn example() -> Result<()> {
+let founder = Identity::generate();
+let operator = Identity::generate();
+let namespace = Namespace::new("acme", 1)?;
+let (genesis, pin) = GenesisBuilder::new(namespace, 1)
+    .founder(founder.peer_id(), "office", founder.public_key())
+    .build()?;
+let directory = tempfile::tempdir()?;
+let storage = |name: &str| Storage {
+    trust: directory.path().join(format!("{name}.trust.jsonl")),
+    journal: directory.path().join(format!("{name}.journal.json")),
+};
+let mut first: Config = Config::new(founder.clone(), genesis.clone(), storage("first"))?;
+first.network.listen = vec!["/ip4/127.0.0.1/tcp/0".parse().map_err(protocol::Error::protocol)?];
+let first = Federation::start(first).await?;
+let mut second: Config = Config::new(operator.clone(), genesis, storage("second"))?;
+second.network.bootstrap = first.node().addresses();
+let second = Federation::start(second).await?;
+second.node().dial(first.node().addresses()[0].clone()).await?;
+
+let mut identity = first.trust_view().state()?.as_ref().clone();
+assert_eq!(identity.checkpoint().genesis, pin);
+let actions = [
+    TrustAction::ConfirmMember {
+        member: operator.peer_id().to_string(), club: "office".into(),
+        device: Some(operator.peer_id().to_string()), evidence: "manual".into(), verifier: None,
+    },
+    TrustAction::RegisterService {
+        service: "governance".into(), audience: founder.peer_id().to_string(), club: "office".into(),
+    },
+    TrustAction::GrantPermission {
+        id: "operator-admin".into(), member: operator.peer_id().to_string(),
+        service: "governance".into(), permission: "admin".into(),
+    },
+];
+for action in actions {
+    let mut draft = RecordBuilder::new(&identity, action);
+    draft.sign(&founder)?;
+    if matches!(draft.record().action, TrustAction::ConfirmMember { .. }) {
+        draft.sign(&operator)?;
+    }
+    let record = draft.finish()?;
+    first.append_identity(record.clone()).await?;
+    identity.apply(&record)?;
 }
+second.synchronize(first.node().peer_id()).await?;
+first.authority().apply(&operator, Action::<EmptyDomain>::AnchorDigest {
+    id: "report".into(), digest: "a".repeat(64),
+}).await?;
+assert_eq!(first.authority().state(operator.peer_id()).await?.revision, 1);
+first.shutdown().await;
+second.shutdown().await;
+first.join().await?;
+second.join().await?;
+# Ok(())
+# }
 ```
 
-Use a persistent identity and a reviewed `TrustGenesis`. `Storage`
-requires distinct `trust` and `journal` file paths with existing parent directories.
-Missing constructor arguments fail to compile; invalid genesis, empty paths, and
-invalid bindings return descriptive errors before starting the node.
+Use persistent device keys and independently distribute and review the genesis
+pin in production. `Storage` requires distinct trust and journal file paths with
+existing parent directories. `Config::new` enables identity, governance, and
+event services, pins governance to the identity genesis and local audience, and
+uses the first founder's club. Assembly grants no permissions automatically.
 
-`Config::new` enables all three services and creates a governance binding pinned
-to the supplied identity genesis, addressed to the local peer, scoped to service
-`governance` and the first founder's club. Adjust `config.binding` for another
-club or service and `config.domain` for initial business state. Register the
-service and grant its `read`, `write`, or `admin` permissions through signed
-identity records before submitting governance commands. Assembly grants no
-permissions automatically. Each instance owns a local journal; this API does not
-configure replicated consensus.
+### Consensus assembly
 
-Set `config.network.bootstrap` to known peer addresses, then use
-`federation.synchronize(peer).await?` to pull and verify their signed identity
-history. Synchronization is explicit; nodes must share the identity genesis and
-protocol namespace. A failed synchronization makes the local trust view stale.
-The local writer stays current until a synchronization failure or shutdown.
-Reopen durable history with the same namespace, binding, and initial domain state.
+`Config.consensus` defaults to `None`: each instance is a single writer with an
+independent local governance journal. Identity synchronization does not replicate
+that journal. Set `Some(ConsensusConfig { members })` for replicated governance.
+Members are 1, 3, 5, or 7 distinct peers, each specified as a complete multiaddress
+ending in `/p2p/<peer>`. Every replica supplies the same members, governance
+binding, initial domain state, and identity genesis. Member IDs are assigned by
+sorted peer strings so input order does not change the cluster pin. For example,
+set every replica's `config.binding.audience` to the chosen service peer before
+starting; register that audience and grant permissions through identity history.
 
-`config.namespace` and `config.session_policy` override the corresponding network
-fields. The session extension defaults to `None`. `config.access` defaults to
-`AccessPolicy::Deny` and applies to business services registered through
-`publish_service`; `take_incoming` yields their admitted sessions for application
-hooks. Raw authority protocols use their existing signature and permission checks.
-`Services` independently controls identity, governance, and event serving.
-`shutdown` signals cancellation; `join` drains all service tasks and stops the node,
-returning the first task error. Enabled protocols are registered before `start`
-returns. Dropping the instance cancels its tasks.
+Assembly uses `authority::consensus::Cluster::start`, adds remote members as
+bootstrap addresses, serves consensus governance and events, and exposes the
+replica through `cluster()`. Call `cluster().initialize().await` once
+on the chosen initial node of a new cluster; never initialize on restart.
+`authority()` provides the same read and command interface for both modes.
+`journal()` returns `Some` only in single-writer mode. Replication uses the
+existing consensus persistence format. Shutdown drains Raft before stopping the
+transport.
+
+### Authorization freshness and lifecycle
+
+`Config.max_staleness` defaults to 300 seconds and must be finite and positive.
+Starting confirms the locally replayed identity head for one lease.
+Reads and writes require a current view; expiry returns
+`Error::AuthorityUnavailable`. Identity reads and appends do not renew that lease.
+Call `refresh().await` only when the host can confirm that its locally
+verified identity head is current, or use `synchronize(peer).await` to fetch and
+verify a peer's complete signed identity history. Refresh is available in both
+modes so expired replicas can recover without restarting. Synchronization failure immediately marks the view stale; shutdown
+also invalidates it. No background task renews authorization freshness.
+
+`config.namespace` and `config.session_policy` override their network equivalents.
+The session policy is an optional `Arc<dyn Fn(&TrustState, &str) -> Option<String>
++ Send + Sync>` and can capture application configuration. Its default is `None`.
+The lower-level `NodeConfig` keeps its existing game profile policy by default.
+`config.access` defaults to `AccessPolicy::Deny` for `publish_service` business
+hooks; raw authority protocols apply their own checks. `Services` controls
+identity, governance, and event serving. Consensus serving is required when
+consensus is configured. `shutdown().await` signals cancellation and returns
+unit; `join().await` drains tasks, stops Raft and the node, and returns task errors.
 
 ## MCP envelope gateway
 

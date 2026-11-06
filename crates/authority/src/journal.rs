@@ -227,15 +227,28 @@ pub async fn serve<D: Domain>(
     identity: crate::trust::TrustView,
     protocol: &str,
 ) -> Result<()> {
+    serve_until(node, journal, identity, protocol, std::future::pending()).await
+}
+/// Stop accepting streams when `stop` completes, then cancel and await every handler.
+pub async fn serve_until<D: Domain>(
+    node: &crate::Node,
+    journal: std::sync::Arc<tokio::sync::Mutex<Journal<D>>>,
+    identity: crate::trust::TrustView,
+    protocol: &str,
+    stop: impl std::future::Future<Output = ()>,
+) -> Result<()> {
     use futures::StreamExt;
     let protocol = node.namespace().resolve_protocol(protocol);
     let mut incoming = node.accept_protocol(&protocol)?;
     let mut tasks = tokio::task::JoinSet::new();
     let limit = std::sync::Arc::new(tokio::sync::Semaphore::new(32));
     let replay_cache = std::sync::Arc::new(identity::mcp_envelope::ReplayCache::default());
+    tokio::pin!(stop);
     loop {
         tokio::select! {
-            Some((peer, mut stream)) = incoming.next() => {
+            _ = &mut stop => break,
+            next = incoming.next() => {
+                let Some((peer, mut stream)) = next else { break; };
                 let Ok(permit) = limit.clone().try_acquire_owned() else { continue; };
                 let journal = journal.clone();
                 let identity=identity.clone();
@@ -266,7 +279,9 @@ pub async fn serve<D: Domain>(
                 });
             }
             Some(result) = tasks.join_next(), if !tasks.is_empty() => { if let Err(error) = result { tracing::error!(%error, "governance task failed"); } }
-            else => return Ok(()),
         }
     }
+    drop(incoming);
+    tasks.shutdown().await;
+    Ok(())
 }

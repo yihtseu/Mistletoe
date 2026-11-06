@@ -105,14 +105,46 @@ pub async fn serve_with_view(
     writable: bool,
     view: TrustView,
 ) -> Result<()> {
+    serve_inner(node, log, writable, view, true, std::future::pending()).await
+}
+/// Serve a bounded view without refreshing it as a side effect of reading or appending.
+/// Hosts must refresh the writer or synchronize a replica.
+pub async fn serve_current(
+    node: &Node,
+    log: Arc<Mutex<TrustLog>>,
+    writable: bool,
+    view: TrustView,
+) -> Result<()> {
+    serve_current_until(node, log, writable, view, std::future::pending()).await
+}
+/// Stop accepting streams when `stop` completes, then cancel and await every handler.
+pub async fn serve_current_until(
+    node: &Node,
+    log: Arc<Mutex<TrustLog>>,
+    writable: bool,
+    view: TrustView,
+    stop: impl std::future::Future<Output = ()>,
+) -> Result<()> {
+    serve_inner(node, log, writable, view, false, stop).await
+}
+async fn serve_inner(
+    node: &Node,
+    log: Arc<Mutex<TrustLog>>,
+    writable: bool,
+    view: TrustView,
+    renew_writer: bool,
+    stop: impl std::future::Future<Output = ()>,
+) -> Result<()> {
     use futures::{AsyncWriteExt, StreamExt};
     let mut incoming = node.accept_protocol(&node.namespace().trust_protocol())?;
     let mut tasks = tokio::task::JoinSet::new();
     let permits = Arc::new(tokio::sync::Semaphore::new(32));
-    loop {
+    tokio::pin!(stop);
+    let result = loop {
         tokio::select! {
+            _ = &mut stop => break Ok(()),
             next = incoming.next() => {
-                let Some((_,mut stream)) = next else { return Err(Error::Stopped); };
+                let Some((_,mut stream)) = next else { break Err(Error::Stopped); };
                 let Ok(permit) = permits.clone().try_acquire_owned() else { continue; };
                 let log=log.clone();let view=view.clone();
                 tasks.spawn(async move {
@@ -127,8 +159,8 @@ pub async fn serve_with_view(
                             TrustRequest::Genesis => TrustResponse {checkpoint:log.state().checkpoint().clone(), records:Vec::new(), error:None, genesis:Some(log.genesis().clone())},
                             request => {
                             let result=match request {
-                            TrustRequest::Read {checkpoint} => {if writable {log.mark_current()?;} view.state().and_then(|_|log.page(&checkpoint))},
-                            TrustRequest::Append {record} if writable => log.append(record).and_then(|()| {log.mark_current()?; Ok(Vec::new())}),
+                            TrustRequest::Read {checkpoint} => {if writable && renew_writer {log.mark_current()?;} view.state().and_then(|_|log.page(&checkpoint))},
+                            TrustRequest::Append {record} if writable => (if renew_writer { Ok(()) } else { view.state().map(|_| ()) }).and_then(|_| log.append(record)).and_then(|()| {if renew_writer {log.mark_current()?;} Ok(Vec::new())}),
                             _ => Err(Error::Denied),
                         };
                         match result {
@@ -150,5 +182,8 @@ pub async fn serve_with_view(
             },
             Some(result)=tasks.join_next(), if !tasks.is_empty()=> { if !matches!(result,Ok(Ok(()))) { tracing::debug!("identity exchange ended"); } },
         }
-    }
+    };
+    drop(incoming);
+    tasks.shutdown().await;
+    result
 }

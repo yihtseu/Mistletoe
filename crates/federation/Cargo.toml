@@ -16,7 +16,7 @@ identity = { package = "federation-identity", version = "0.2.0", path = "../iden
 state = { package = "federation-state", version = "0.2.0", path = "../state" }
 journal = { package = "federation-journal", version = "0.2.0", path = "../journal" }
 node = { package = "federation-node", version = "0.2.0", path = "../node" }
-authority = { package = "federation-authority", version = "0.2.0", path = "../authority" }
+authority = { package = "federation-authority", version = "0.2.0", path = "../authority", features = ["consensus"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
 
 [dev-dependencies]

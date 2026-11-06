@@ -8,5 +8,5 @@ mod access;
 mod node;
 mod service;
 pub use access::AccessPolicy;
-pub use node::{IncomingSession, Node, NodeConfig, RelayConfig, SessionStream};
+pub use node::{IncomingSession, Node, NodeConfig, RelayConfig, SessionPolicy, SessionStream};
 pub use service::{Service, ServiceId};

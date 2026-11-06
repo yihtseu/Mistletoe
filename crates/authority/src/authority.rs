@@ -19,12 +19,22 @@ pub enum Authority<D: Domain> {
 }
 impl<D: Domain> Authority<D> {
     pub async fn serve(self, node: Arc<crate::Node>, protocol: &str) -> Result<()> {
+        self.serve_until(node, protocol, std::future::pending())
+            .await
+    }
+    /// Stop accepting streams and await all request handlers before returning.
+    pub async fn serve_until(
+        self,
+        node: Arc<crate::Node>,
+        protocol: &str,
+        stop: impl std::future::Future<Output = ()>,
+    ) -> Result<()> {
         match self {
             Self::Local { journal, view, .. } => {
-                crate::journal::serve(&node, journal, view, protocol).await
+                crate::journal::serve_until(&node, journal, view, protocol, stop).await
             }
             #[cfg(feature = "consensus")]
-            Self::Replicated(cluster) => cluster.serve(protocol).await,
+            Self::Replicated(cluster) => cluster.serve_until(protocol, stop).await,
         }
     }
     /// Only the elected replica runs external side effects; commits still require quorum.

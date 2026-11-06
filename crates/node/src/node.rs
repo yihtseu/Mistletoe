@@ -26,7 +26,8 @@ fn game_profile_session(state: &identity::trust::TrustState, member: &str) -> Op
     state.profile(member).map(str::to_owned)
 }
 
-type SessionPolicy = fn(&identity::trust::TrustState, &str) -> Option<String>;
+pub type SessionPolicy =
+    Arc<dyn Fn(&identity::trust::TrustState, &str) -> Option<String> + Send + Sync>;
 
 struct SessionPolicies {
     changes: watch::Receiver<()>,
@@ -53,7 +54,7 @@ impl Default for RelayConfig {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct NodeConfig {
     pub namespace: Namespace,
     pub listen: Vec<Multiaddr>,
@@ -71,6 +72,26 @@ pub struct NodeConfig {
     /// Defaults to the game profile binding for compatibility. This does not change
     /// the legacy game extension fields included in admission claims.
     pub session_policy: Option<SessionPolicy>,
+}
+
+impl std::fmt::Debug for NodeConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NodeConfig")
+            .field("namespace", &self.namespace)
+            .field("listen", &self.listen)
+            .field("external_addresses", &self.external_addresses)
+            .field("relay", &self.relay)
+            .field("hole_punching", &self.hole_punching)
+            .field("max_sessions", &self.max_sessions)
+            .field("discovery_server", &self.discovery_server)
+            .field("lan_discovery", &self.lan_discovery)
+            .field("bootstrap", &self.bootstrap)
+            .field(
+                "session_policy",
+                &self.session_policy.as_ref().map(|_| "custom"),
+            )
+            .finish()
+    }
 }
 
 impl NodeConfig {
@@ -92,7 +113,7 @@ impl NodeConfig {
             discovery_server: false,
             lan_discovery: false,
             bootstrap: Vec::new(),
-            session_policy: Some(game_profile_session),
+            session_policy: Some(Arc::new(game_profile_session)),
         }
     }
 }
@@ -734,7 +755,7 @@ async fn run(
             Some((peer, stream)) = sessions.next() => {
                 let Ok(permit) = handlers.clone().try_acquire_owned() else { continue; };
                 let (catalog, incoming, permits) = (catalog.clone(), incoming.clone(), permits.clone());
-                let policies = SessionPolicies { changes: policy_changes.clone(), extension: session_policy };
+                let policies = SessionPolicies { changes: policy_changes.clone(), extension: session_policy.clone() };
                 tasks.spawn(async move {
                     let _permit = permit;
                     let result = timeout(REQUEST_TIMEOUT, accept_session(peer, local, stream, catalog, incoming, permits, policies)).await;
@@ -837,6 +858,7 @@ async fn accept_session(
                 let state = view.state()?;
                 session_binding = policies
                     .extension
+                    .as_ref()
                     .and_then(|policy| policy(&state, &member));
                 let claims = crate::protocol::TrustAdmission {
                     clubs: state.clubs(&member),
@@ -972,7 +994,10 @@ fn trust_guard(
                 let Some(member) = state.member_for_device(&peer.to_string()) else {
                     return;
                 };
-                if session_policy.is_some_and(|policy| policy(&state, member) != expected_binding) {
+                if session_policy
+                    .as_ref()
+                    .is_some_and(|policy| policy(&state, member) != expected_binding)
+                {
                     return;
                 }
                 if !requirements.iter().any(|requirement| {
@@ -1177,7 +1202,7 @@ mod session_policy_tests {
                 self.catalog.clone(),
                 SessionPolicies {
                     changes: self.changes.subscribe(),
-                    extension: policy,
+                    extension: policy.clone(),
                 },
                 policy.and_then(|binding| binding(self.log.state(), "member")),
             )
@@ -1249,9 +1274,10 @@ mod session_policy_tests {
     #[tokio::test]
     async fn injected_session_binding_can_track_members_instead_of_game_profile() {
         let mut fixture = Fixture::new(false).await;
-        let mut guard = fixture.guard(Some(|state, _member| {
-            Some(state.members().len().to_string())
-        }));
+        let prefix = String::from("members");
+        let mut guard = fixture.guard(Some(Arc::new(move |state, _member| {
+            Some(format!("{prefix}:{}", state.members().len()))
+        })));
         active(&mut guard);
         fixture.profile("0123456789abcdef0123456789abcdef");
         active(&mut guard);

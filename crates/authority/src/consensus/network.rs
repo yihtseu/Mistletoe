@@ -189,7 +189,11 @@ impl RaftNetwork<TypeConfig> for Connection {
             .await
     }
 }
-pub async fn serve<D: Domain>(cluster: Arc<Cluster<D>>, protocol: &str) -> Result<()> {
+pub async fn serve_until<D: Domain>(
+    cluster: Arc<Cluster<D>>,
+    protocol: &str,
+    stop: impl std::future::Future<Output = ()>,
+) -> Result<()> {
     let protocol = cluster.node.namespace().resolve_protocol(protocol);
     let mut rpc = cluster
         .node
@@ -197,9 +201,12 @@ pub async fn serve<D: Domain>(cluster: Arc<Cluster<D>>, protocol: &str) -> Resul
     let mut governance = cluster.node.accept_protocol(&protocol)?;
     let capacity = Arc::new(Semaphore::new(128));
     let mut tasks = JoinSet::new();
+    tokio::pin!(stop);
     loop {
         tokio::select! {
-         Some((peer,mut stream))=rpc.next()=>{
+         _ = &mut stop => break,
+         next=rpc.next()=>{
+          let Some((peer,mut stream))=next else {break;};
           let Ok(permit)=capacity.clone().try_acquire_owned()else{continue;};let cluster=cluster.clone();let protocol=protocol.clone();
           tasks.spawn(async move{let _permit=permit;let result=timeout(Duration::from_secs(15),async{
            let envelope:Envelope=receive(&mut stream,MAX_RPC).await?;
@@ -215,7 +222,8 @@ pub async fn serve<D: Domain>(cluster: Arc<Cluster<D>>, protocol: &str) -> Resul
            }
           }).await;if !matches!(result,Ok(Ok(()))){tracing::debug!(%peer,"raft RPC rejected");}});
          }
-         Some((peer,mut stream))=governance.next()=>{
+         next=governance.next()=>{
+          let Some((peer,mut stream))=next else {break;};
           let Ok(permit)=capacity.clone().try_acquire_owned()else{continue;};let cluster=cluster.clone();let protocol=protocol.clone();
           tasks.spawn(async move{let _permit=permit;let result=timeout(Duration::from_secs(30),async{
            let exchange:Exchange=receive(&mut stream,crate::journal::MAX_SNAPSHOT).await?;
@@ -243,9 +251,11 @@ pub async fn serve<D: Domain>(cluster: Arc<Cluster<D>>, protocol: &str) -> Resul
           }).await;if !matches!(result,Ok(Ok(()))){tracing::debug!(%peer,"consensus governance request ended");}});
          }
          Some(result)=tasks.join_next(),if !tasks.is_empty()=>{if let Err(error)=result{tracing::error!(%error,"consensus handler failed");}}
-         else=>return Ok(())
         }
     }
+    drop((rpc, governance));
+    tasks.shutdown().await;
+    Ok(())
 }
 
 /// Dial the first reachable address of `peer`, then open the consensus protocol stream.

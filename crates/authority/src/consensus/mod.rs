@@ -200,10 +200,29 @@ impl<D: Domain> Cluster<D> {
         self.response(actor).await?.state.ok_or(Error::Denied)
     }
     pub async fn serve(self: Arc<Self>, protocol: &str) -> Result<()> {
-        tokio::select! {
-            result = network::serve(self.clone(), protocol) => result,
+        self.serve_until(protocol, std::future::pending()).await
+    }
+    /// Await network handlers even when cancellation or membership maintenance ends first.
+    pub async fn serve_until(
+        self: Arc<Self>,
+        protocol: &str,
+        stop: impl std::future::Future<Output = ()>,
+    ) -> Result<()> {
+        let (cancel, cancelled) = tokio::sync::oneshot::channel();
+        let serving = network::serve_until(self.clone(), protocol, async {
+            let _ = cancelled.await;
+        });
+        tokio::pin!(serving);
+        let result = tokio::select! {
+            biased;
+            // Register protocols before polling membership maintenance.
+            result = &mut serving => return result,
+            _ = stop => Ok(()),
             result = self.maintain_membership() => result,
-        }
+        };
+        let _ = cancel.send(());
+        let drained = serving.await;
+        result.and(drained)
     }
 
     pub(crate) async fn accepts(&self, id: u64, peer: crate::PeerId) -> bool {

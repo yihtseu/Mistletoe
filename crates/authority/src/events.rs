@@ -46,12 +46,24 @@ pub async fn serve_authority<D: Domain>(
     authority: crate::authority::Authority<D>,
     protocol: &str,
 ) -> Result<()> {
+    serve_authority_until(node, authority, protocol, std::future::pending()).await
+}
+/// Stop accepting subscriptions when `stop` completes, then cancel and await handlers.
+pub async fn serve_authority_until<D: Domain>(
+    node: Arc<Node>,
+    authority: crate::authority::Authority<D>,
+    protocol: &str,
+    stop: impl std::future::Future<Output = ()>,
+) -> Result<()> {
     let mut incoming = node.accept_protocol(protocol)?;
     let capacity = Arc::new(Semaphore::new(128));
     let mut tasks = JoinSet::new();
+    tokio::pin!(stop);
     loop {
         tokio::select! {
-         Some((peer,mut stream))=incoming.next()=>{
+         _ = &mut stop => break,
+         next=incoming.next()=>{
+          let Some((peer,mut stream))=next else {break;};
           let Ok(permit)=capacity.clone().try_acquire_owned()else{continue;};let authority=authority.clone();
           tasks.spawn(async move{
            let _permit=permit;
@@ -78,7 +90,9 @@ pub async fn serve_authority<D: Domain>(
           });
          }
          Some(result)=tasks.join_next(),if !tasks.is_empty()=>{if let Err(error)=result{tracing::error!(%error,"event handler failed");}}
-         else=>return Ok(())
         }
     }
+    drop(incoming);
+    tasks.shutdown().await;
+    Ok(())
 }
