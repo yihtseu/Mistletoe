@@ -470,6 +470,7 @@ pub const OPS_PAGE_LIMIT: u32 = 50;
 #[serde(rename_all = "snake_case")]
 pub enum OpsErrorCode {
     PermissionDenied,
+    AuthorityUnavailable,
     InvalidRequest,
     NotFound,
     Busy,
