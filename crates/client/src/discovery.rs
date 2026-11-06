@@ -22,7 +22,7 @@ pub struct Discovered {
     pub genesis_hash: String,
     /// Pinned application genesis hash, when the host serves one.
     pub application: Option<String>,
-    pub services: Vec<String>,
+    pub services: Vec<crate::protocol::ServiceRecord>,
 }
 
 /// mDNS announcements hand out every local interface, including unreachable virtual
@@ -108,11 +108,7 @@ pub async fn discover(identity: Identity, wait: Option<Duration>) -> Result<Vec<
                 genesis,
                 genesis_hash: pin,
                 application,
-                services: node
-                    .list_services(peer)
-                    .await
-                    .map(|records| records.into_iter().map(|record| record.id).collect())
-                    .unwrap_or_default(),
+                services: node.list_services(peer).await.unwrap_or_default(),
             });
         }
         Ok(servers)

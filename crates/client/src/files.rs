@@ -1,9 +1,16 @@
 //! Signed block upload followed by a single compare-and-swap directory commit.
+#[cfg(feature = "game")]
+use crate::Identity;
+#[cfg(feature = "game")]
 use crate::application::Application;
-use crate::{Error, Identity, Node, PeerId, Result};
+use crate::{Error, Node, PeerId, Result};
+#[cfg(feature = "game")]
 use authority::journal;
+#[cfg(feature = "game")]
 use protocol::{Cid, FileNode, IpldBlock};
+#[cfg(feature = "game")]
 pub type Snapshot = state::State<Application>;
+#[cfg(feature = "game")]
 pub async fn snapshot(node: &Node, peer: PeerId, genesis: &str) -> Result<Snapshot> {
     journal::request::<Application>(
         node,
@@ -16,12 +23,14 @@ pub async fn snapshot(node: &Node, peer: PeerId, genesis: &str) -> Result<Snapsh
     .state
     .ok_or(Error::Denied)
 }
+#[cfg(feature = "game")]
 pub struct Upload<'a> {
     pub branch: &'a str,
     pub path: &'a str,
     pub message: &'a str,
     pub bytes: &'a [u8],
 }
+#[cfg(feature = "game")]
 pub async fn upload(
     node: &Node,
     peer: PeerId,
@@ -99,6 +108,7 @@ pub async fn upload(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg(feature = "game")]
 async fn apply_with_identity(
     node: &Node,
     peer: PeerId,
