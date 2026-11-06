@@ -1,5 +1,8 @@
-//! Deterministic point balances, oracle limits, and signed AI spending budgets.
-use crate::{EventAction, EventsState, workflows::OrganizationAction};
+//! Player activity attestations and oracle limits, with legacy office budget adapters.
+use super::{EventAction, EventsState, workflows::OrganizationAction};
+use crate::MAX_RECORDS;
+use crate::office::activities::{club_manager, manage};
+pub use crate::office::points::{AiDocument, BudgetAuthorization};
 use protocol::{AiAllowance, Cid, Error, PointAccount, Result};
 use serde::{Deserialize, Serialize};
 use state::Context;
@@ -11,7 +14,6 @@ pub const WEIGHT_DENOMINATOR: u64 = 10_000;
 const MAX_WEIGHT_BPS: u64 = 20_000;
 const MAX_BATCH_SLICES: u64 = 12;
 const MAX_PLAYERS: usize = 256;
-const MAX_RECORDS: usize = 10_000;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -106,52 +108,14 @@ pub struct ActivityReceipt {
     pub credited_day: u64,
     pub awarded: BTreeMap<String, u64>,
 }
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub struct BudgetAuthorization {
-    pub account: PointAccount,
-    pub epoch: u64,
-    pub remaining_points: u64,
-}
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub struct AiDocument {
-    pub member: String,
-    pub worker: String,
-    pub output: Cid,
-    pub created_ms: u64,
-}
-
 pub fn balance(state: &EventsState, account: &PointAccount) -> u64 {
-    state
-        .organization
-        .points
-        .get(&account.club)
-        .and_then(|m| m.get(&account.member))
-        .copied()
-        .unwrap_or(0)
+    crate::office::points::balance(&state.organization.points, account)
 }
 pub fn debit(state: &mut EventsState, account: &PointAccount, amount: u64) -> Result<()> {
-    let value = balance(state, account)
-        .checked_sub(amount)
-        .ok_or(Error::Denied)?;
-    state
-        .organization
-        .points
-        .entry(account.club.clone())
-        .or_default()
-        .insert(account.member.clone(), value);
-    Ok(())
+    crate::office::points::debit(&mut state.organization.points, account, amount)
 }
 pub fn credit(state: &mut EventsState, account: &PointAccount, amount: u64) -> Result<()> {
-    let value = balance(state, account)
-        .checked_add(amount)
-        .ok_or(Error::Capacity)?;
-    state
-        .organization
-        .points
-        .entry(account.club.clone())
-        .or_default()
-        .insert(account.member.clone(), value);
-    Ok(())
+    crate::office::points::credit(&mut state.organization.points, account, amount)
 }
 pub fn workflow_payer(
     state: &EventsState,
@@ -168,19 +132,7 @@ pub fn workflow_payer(
         }
         _ => return Err(Error::Denied),
     };
-    let budget = state
-        .organization
-        .ai_allowances
-        .get(&scope)
-        .filter(|b| b.remaining_points > 0)
-        .ok_or(Error::Denied)?;
-    Ok((
-        budget.account.clone(),
-        AiAllowance {
-            scope,
-            epoch: budget.epoch,
-        },
-    ))
+    crate::office::points::workflow_payer(&state.organization.ai_allowances, scope)
 }
 pub fn debit_allowance(
     state: &mut EventsState,
@@ -188,19 +140,12 @@ pub fn debit_allowance(
     allowance: &AiAllowance,
     amount: u64,
 ) -> Result<()> {
-    let budget = state
-        .organization
-        .ai_allowances
-        .get_mut(&allowance.scope)
-        .ok_or(Error::Denied)?;
-    if budget.epoch != allowance.epoch || &budget.account != account {
-        return Err(Error::Denied);
-    }
-    budget.remaining_points = budget
-        .remaining_points
-        .checked_sub(amount)
-        .ok_or(Error::Denied)?;
-    Ok(())
+    crate::office::points::debit_allowance(
+        &mut state.organization.ai_allowances,
+        account,
+        allowance,
+        amount,
+    )
 }
 pub fn refund_allowance(
     state: &mut EventsState,
@@ -208,17 +153,12 @@ pub fn refund_allowance(
     allowance: &AiAllowance,
     amount: u64,
 ) -> Result<()> {
-    // Replacing or revoking a consent never restores an older spending authorization.
-    if let Some(budget) = state.organization.ai_allowances.get_mut(&allowance.scope)
-        && budget.epoch == allowance.epoch
-        && &budget.account == account
-    {
-        budget.remaining_points = budget
-            .remaining_points
-            .checked_add(amount)
-            .ok_or(Error::Capacity)?;
-    }
-    Ok(())
+    crate::office::points::refund_allowance(
+        &mut state.organization.ai_allowances,
+        account,
+        allowance,
+        amount,
+    )
 }
 fn administrator(ctx: &Context<'_>) -> Result<()> {
     if ctx.core.admins.contains(ctx.actor) {
@@ -267,7 +207,7 @@ pub fn transition(
             if let Some(existing) = state.organization.oracle_sources.get_mut(&id) {
                 existing.config = source;
             } else {
-                if state.organization.oracle_sources.len() >= crate::workflows::MAX_ITEMS {
+                if state.organization.oracle_sources.len() >= super::workflows::MAX_ITEMS {
                     return Err(Error::Capacity);
                 }
                 state.organization.oracle_sources.insert(
@@ -303,10 +243,10 @@ pub fn transition(
             let (member, record) = ctx.member()?;
             let allowed = if let Some(id) = scope.strip_prefix("event:") {
                 let event = state.events.get(id).ok_or(Error::NotFound)?;
-                crate::manage(event, ctx)
+                manage(event, ctx)
             } else if let Some(id) = scope.strip_prefix("report:") {
                 let report = state.organization.reports.get(id).ok_or(Error::NotFound)?;
-                crate::club_manager(ctx, &report.club)
+                club_manager(ctx, &report.club)
             } else {
                 false
             };

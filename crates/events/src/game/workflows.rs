@@ -1,5 +1,7 @@
-//! Office business workflows. All decisions are derived from signed state and server time.
-use crate::{EventsState, Phase, active, club_manager, manage, text};
+//! Compatibility workflows combining office records with game resources and results.
+use super::{EventsState, Phase};
+use crate::office::activities::{active, club_manager, manage, text};
+pub use crate::office::workflows::*;
 use protocol::{Cid, Error, Result};
 use serde::{Deserialize, Serialize};
 use state::Context;
@@ -18,38 +20,17 @@ pub struct OrganizationState {
     pub plans: BTreeMap<String, Plan>,
     pub reports: BTreeMap<String, Report>,
     pub points: BTreeMap<String, BTreeMap<String, u64>>,
-    pub activity_policy: Option<crate::points::ActivityPolicy>,
-    pub oracle_sources: BTreeMap<String, crate::points::OracleSource>,
-    pub activity_members: BTreeMap<String, crate::points::DayUsage>,
-    pub activity_receipts: BTreeMap<String, crate::points::ActivityReceipt>,
-    pub ai_allowances: BTreeMap<String, crate::points::BudgetAuthorization>,
-    pub ai_documents: BTreeMap<String, crate::points::AiDocument>,
+    pub activity_policy: Option<super::points::ActivityPolicy>,
+    pub oracle_sources: BTreeMap<String, super::points::OracleSource>,
+    pub activity_members: BTreeMap<String, super::points::DayUsage>,
+    pub activity_receipts: BTreeMap<String, super::points::ActivityReceipt>,
+    pub ai_allowances: BTreeMap<String, super::points::BudgetAuthorization>,
+    pub ai_documents: BTreeMap<String, super::points::AiDocument>,
     pub notices: BTreeMap<String, Notice>,
     pub publications: BTreeMap<String, PublicReport>,
     pub push_checkpoints: BTreeMap<String, PushCheckpoint>,
 }
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub struct PublicReport {
-    pub club: String,
-    pub kind: ReportKind,
-    pub period_start_ms: u64,
-    pub period_end_ms: u64,
-    pub version: u64,
-    pub output: Cid,
-    pub published_ms: u64,
-}
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub struct PushCheckpoint {
-    pub revision: u64,
-    pub ciphertext: String,
-}
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub struct Automation {
-    pub worker: String,
-    pub model: String,
-    pub max_tokens: u32,
-    pub timeout_ms: u64,
-}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct GameResource {
     pub title: String,
@@ -69,25 +50,7 @@ pub enum Kind {
     Online,
     Meeting,
 }
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum ClubKind {
-    Official,
-    Independent,
-}
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub struct SchoolProfile {
-    pub kind: ClubKind,
-    pub mua_requirements: Cid,
-    pub mua_recipient: String,
-    pub annual_requirements: Option<Cid>,
-    pub annual_recipient: Option<String>,
-}
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub struct School {
-    pub kind: ClubKind,
-    pub participants: BTreeSet<String>,
-}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Opinion {
     pub member: String,
@@ -95,13 +58,7 @@ pub struct Opinion {
     pub document: Cid,
     pub games: BTreeSet<String>,
 }
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub struct Consent {
-    pub transcript: Option<Cid>,
-    pub member: String,
-    pub epoch: u64,
-    pub document: Cid,
-}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RewardRule {
     pub points: u64,
@@ -165,60 +122,25 @@ pub struct Plan {
     pub ends_ms: u64,
     pub worker: String,
 }
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum ReportKind {
-    MuaAnnual,
-    ClubAnnualReview,
-}
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum ReportStatus {
-    Generating,
-    Draft,
-    Published,
-}
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub struct Report {
-    pub club: String,
-    pub creator: String,
-    pub kind: ReportKind,
-    pub period_start_ms: u64,
-    pub period_end_ms: u64,
-    pub recipient: String,
-    pub requirements: Cid,
-    pub evidence: Cid,
-    pub output: Option<Cid>,
-    pub status: ReportStatus,
-    pub version: u64,
-    pub worker: String,
-}
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub struct Notice {
-    pub event: String,
-    pub task: String,
-    pub member: String,
-    pub due_ms: u64,
-    pub acknowledged_ms: Option<u64>,
-}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "type", deny_unknown_fields)]
 pub enum OrganizationAction {
     #[serde(rename = "organization.activity_policy")]
     ActivityPolicy {
-        policy: crate::points::ActivityPolicy,
+        policy: super::points::ActivityPolicy,
     },
     #[serde(rename = "organization.oracle_source")]
     OracleSource {
         id: String,
-        source: crate::points::OracleSourcePolicy,
+        source: super::points::OracleSourcePolicy,
     },
     #[serde(rename = "organization.activity_attest")]
     ActivityAttest {
         source: String,
         window_start_ms: u64,
         window_end_ms: u64,
-        players: BTreeMap<String, crate::points::ActivityTotals>,
+        players: BTreeMap<String, super::points::ActivityTotals>,
         evidence: protocol::IpldBlock,
     },
     #[serde(rename = "organization.authorize_ai")]
@@ -378,7 +300,7 @@ pub fn evidence(state: &EventsState, action: &OrganizationAction) -> Result<Vec<
                 return Err(Error::Denied);
             }
             let p = plan(state, event)?;
-            serde_json::json!({"event":e,"plan":p,"planning_document":document_evidence(state,&e.brief_hash.parse()?)?,"opinions":p.opinions.iter().map(|(club,o)|Ok((club,document_evidence(state,&o.document)?))).collect::<Result<BTreeMap<_,_>>>()?,"consents":p.consents.iter().map(|(subject,c)|Ok((subject,consent_evidence(state,c)?))).collect::<Result<BTreeMap<_,_>>>()?,"signups":state.signups.get(event),"checkins":state.checkins.get(event),"tasks":state.tasks.iter().filter(|(_,t)|&t.event==event).collect::<BTreeMap<_,_>>()})
+            serde_json::json!({"event":e,"plan":p,"planning_document":document_evidence(&state.files,&e.brief_hash.parse()?)?,"opinions":p.opinions.iter().map(|(club,o)|Ok((club,document_evidence(&state.files,&o.document)?))).collect::<Result<BTreeMap<_,_>>>()?,"consents":p.consents.iter().map(|(subject,c)|Ok((subject,consent_evidence(&state.files,c)?))).collect::<Result<BTreeMap<_,_>>>()?,"signups":state.signups.get(event),"checkins":state.checkins.get(event),"tasks":state.tasks.iter().filter(|(_,t)|&t.event==event).collect::<BTreeMap<_,_>>()})
         }
         OrganizationAction::ReportGenerated { id, version } => {
             let r = state.organization.reports.get(id).ok_or(Error::NotFound)?;
@@ -422,7 +344,7 @@ pub fn generated(
             }
             state.organization.ai_documents.insert(
                 id,
-                crate::points::AiDocument {
+                super::points::AiDocument {
                     member,
                     worker,
                     output,
@@ -469,14 +391,7 @@ pub fn generated(
                 .reports
                 .get_mut(&id)
                 .ok_or(Error::NotFound)?;
-            if r.version != version
-                || r.status != ReportStatus::Generating
-                || ctx.member()?.0 != r.worker
-            {
-                return Err(Error::Denied);
-            }
-            r.output = Some(output);
-            r.status = ReportStatus::Draft;
+            r.generated(ctx, version, output)?;
         }
         _ => return Err(Error::Denied),
     }
@@ -492,7 +407,7 @@ pub fn transition(
         action @ (OrganizationAction::ActivityPolicy { .. }
         | OrganizationAction::OracleSource { .. }
         | OrganizationAction::ActivityAttest { .. }
-        | OrganizationAction::AuthorizeAi { .. }) => crate::points::transition(state, ctx, action)?,
+        | OrganizationAction::AuthorizeAi { .. }) => super::points::transition(state, ctx, action)?,
         OrganizationAction::AiDocument { .. } => return Err(Error::Denied),
         OrganizationAction::Automation { config } => {
             if !(ctx.core.admins.contains(ctx.actor) || member.roles.contains("president"))
@@ -1009,14 +924,7 @@ pub fn transition(
                 .reports
                 .get_mut(&id)
                 .ok_or(Error::NotFound)?;
-            if !club_manager(ctx, &r.club)
-                || !matches!(r.status, ReportStatus::Draft | ReportStatus::Published)
-            {
-                return Err(Error::Denied);
-            }
-            r.output = Some(document);
-            r.version = r.version.checked_add(1).ok_or(Error::Capacity)?;
-            r.status = ReportStatus::Draft;
+            r.revise(ctx, document)?;
         }
         OrganizationAction::ReportPublish { id } => {
             let output = state
@@ -1031,23 +939,8 @@ pub fn transition(
                 .reports
                 .get_mut(&id)
                 .ok_or(Error::NotFound)?;
-            if !club_manager(ctx, &r.club) || r.status != ReportStatus::Draft {
-                return Err(Error::Denied);
-            }
-            let output = r.output.clone().ok_or(Error::Denied)?;
-            r.status = ReportStatus::Published;
-            state.organization.publications.insert(
-                id,
-                PublicReport {
-                    club: r.club.clone(),
-                    kind: r.kind.clone(),
-                    period_start_ms: r.period_start_ms,
-                    period_end_ms: r.period_end_ms,
-                    version: r.version,
-                    output,
-                    published_ms: ctx.now_ms,
-                },
-            );
+            let publication = r.publish(ctx)?;
+            state.organization.publications.insert(id, publication);
         }
         OrganizationAction::PushCheckpoint {
             group,
@@ -1172,11 +1065,11 @@ fn report_evidence(
         .filter(|(_,e)| e.window.starts_ms >= start && e.window.starts_ms < end && (e.organizer == club || e.co_organizers.contains(club)))
         .map(|(id,e)| {
             let plan=state.organization.plans.get(id);
-            let summary=plan.and_then(|p|p.summary.as_ref()).map(|cid|document_evidence(state,cid)).transpose()?;
-            let planning_document=document_evidence(state,&e.brief_hash.parse()?)?;
+            let summary=plan.and_then(|p|p.summary.as_ref()).map(|cid|document_evidence(&state.files,cid)).transpose()?;
+            let planning_document=document_evidence(&state.files,&e.brief_hash.parse()?)?;
             Ok(serde_json::json!({"id":id,"event":e,"plan":plan,"planning_document":planning_document,"summary":summary,"attendance":state.checkins.get(id),"tasks":state.tasks.iter().filter(|(_,t)|&t.event==id).collect::<BTreeMap<_,_>>()}))
         }).collect::<Result<Vec<_>>>()?;
-    let requirements = document_evidence(state, requirements)?;
+    let requirements = document_evidence(&state.files, requirements)?;
     serde_json::to_vec(&serde_json::json!({"club":club,"period_start_ms":start,"period_end_ms":end,"requirements":requirements,"kind":kind,"audience":recipient,"activities":records})).map_err(|e|Error::Protocol(e.to_string()))
 }
 
@@ -1184,22 +1077,5 @@ pub fn league_id(event: &str, game: &str) -> String {
     format!(
         "office-{}",
         protocol::digest(format!("{}:{event}{game}", event.len()).as_bytes())
-    )
-}
-
-fn document_evidence(state: &EventsState, cid: &Cid) -> Result<serde_json::Value> {
-    let bytes = state.files.read(cid)?;
-    if let Some(mime) = protocol::llm_document_mime(&bytes) {
-        return Ok(serde_json::json!({"cid":cid,"mime":mime,"requires_document_review":true}));
-    }
-    Ok(match String::from_utf8(bytes) {
-        Ok(text) => serde_json::json!({"cid":cid,"text":text}),
-        Err(_) => serde_json::json!({"cid":cid,"requires_document_review":true,"text":null}),
-    })
-}
-
-fn consent_evidence(state: &EventsState, consent: &Consent) -> Result<serde_json::Value> {
-    Ok(
-        serde_json::json!({"original":document_evidence(state,&consent.document)?,"transcript":consent.transcript.as_ref().map(|cid|document_evidence(state,cid)).transpose()?}),
     )
 }

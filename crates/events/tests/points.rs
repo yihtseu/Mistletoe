@@ -1,3 +1,4 @@
+#![cfg(feature = "game")]
 #[path = "../../../tests/support/mod.rs"]
 mod support;
 use events::{EventAction, EventsDomain, points::*, workflows::OrganizationAction as O};

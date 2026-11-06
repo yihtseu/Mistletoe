@@ -1,3 +1,4 @@
+#![cfg(feature = "game")]
 use events::{EventAction as E, EventsDomain, Phase, Window};
 use identity::Identity;
 use state::{Domain, governance::Action as A};
