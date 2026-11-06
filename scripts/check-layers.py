@@ -33,7 +33,7 @@ for name, permitted in allowed.items():
                 assert name == "federation" or path != root / "crates" / "federation", (name, "lower layer depends on federation")
                 assert path.is_relative_to(root), (name, dependency, "dependency outside platform")
     if name in {"events", "client"}:
-        assert set(manifest.get("features", {})) <= {"documents"}, (name, "unsupported feature")
+        assert set(manifest.get("features", {})) <= ({"documents", "rooms"} if name == "client" else {"documents"}), (name, "unsupported feature")
     if name == "events":
         assert dependencies["node"].get("optional") is True, "document transport must stay optional"
     if name in {"protocol", "identity", "state"}:

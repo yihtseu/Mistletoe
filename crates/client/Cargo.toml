@@ -6,6 +6,7 @@ publish = false
 
 [features]
 documents = ["events/documents"]
+rooms = []
 
 [dependencies]
 events = { path = "../events", default-features = false }

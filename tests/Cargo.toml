@@ -11,7 +11,7 @@ consensus = ["authority/consensus"]
 authority = { path = "../crates/authority" }
 journal = { path = "../crates/journal" }
 node = { path = "../crates/node" }
-client = { path = "../crates/client", features = ["documents"] }
+client = { path = "../crates/client", features = ["documents", "rooms"] }
 identity = { path = "../crates/identity" }
 state = { path = "../crates/state" }
 protocol = { path = "../crates/protocol" }
