@@ -2,3 +2,10 @@
 resolver = "2"
 members = ["crates/journal", "crates/node", "crates/authority", "crates/federation", "crates/client", "crates/protocol", "crates/identity", "crates/state", "crates/events", "crates/flows", "crates/llm-gateway", "crates/terminal-runtime", "tests"]
 default-members = ["crates/journal", "crates/node", "crates/authority", "crates/federation", "crates/client", "crates/protocol", "crates/identity", "crates/state", "crates/events", "crates/flows", "crates/llm-gateway", "crates/terminal-runtime", "tests"]
+
+[workspace.package]
+version = "0.2.0"
+edition = "2024"
+license = "GPL-3.0-only"
+repository = "https://github.com/JLUCraft/union-core"
+rust-version = "1.89.0"

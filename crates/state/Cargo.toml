@@ -1,12 +1,18 @@
 [package]
+name = "federation-state"
+version.workspace = true
+edition.workspace = true
+description = "Deterministic federation governance transitions and domain state."
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lib]
 name = "state"
-version = "0.2.0"
-edition = "2024"
-publish = false
 
 [dependencies]
-protocol = { path = "../protocol" }
-identity = { path = "../identity" }
+protocol = { package = "federation-protocol", version = "0.2.0", path = "../protocol" }
+identity = { package = "federation-identity", version = "0.2.0", path = "../identity" }
 multiaddr = "0.19"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }

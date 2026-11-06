@@ -43,12 +43,14 @@ print("platform dependency layers verified")
 
 metadata = json.loads(subprocess.check_output(
     ["cargo", "metadata", "--no-deps", "--format-version", "1", "--locked"], cwd=root))
-assert {package["name"] for package in metadata["packages"]} == set(allowed) | {"union-tests"}, "unexpected workspace package"
+package_layers = {"federation" if name == "federation" else f"federation-{name}": name for name in allowed}
+assert {package["name"] for package in metadata["packages"]} == set(package_layers) | {"union-tests"}, "unexpected workspace package"
 for package in metadata["packages"]:
+    layer = package_layers.get(package["name"])
     for dependency in package["dependencies"]:
         if dependency.get("path"):
             assert Path(dependency["path"]).resolve().is_relative_to(root), (package["name"], "dependency outside platform")
-            if package["name"] in allowed and package["name"] != "federation":
+            if layer is not None and layer != "federation":
                 assert Path(dependency["path"]).resolve() != root / "crates" / "federation", (package["name"], "lower layer depends on federation")
     assert all("bin" not in target["kind"] for target in package["targets"]), (package["name"], "executable in library workspace")
 print("library workspace has no executable targets")

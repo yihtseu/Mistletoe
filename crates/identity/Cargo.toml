@@ -1,11 +1,17 @@
 [package]
+name = "federation-identity"
+version.workspace = true
+edition.workspace = true
+description = "Device identities and signed trust history without network transport."
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lib]
 name = "identity"
-version = "0.2.0"
-edition = "2024"
-publish = false
 
 [dependencies]
-protocol = { path = "../protocol" }
+protocol = { package = "federation-protocol", version = "0.2.0", path = "../protocol" }
 libp2p-identity = { version = "0.3", features = ["ed25519", "rand", "peerid"] }
 tempfile = "3"
 serde = { version = "1", features = ["derive"] }

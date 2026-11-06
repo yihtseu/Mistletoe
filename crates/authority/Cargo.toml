@@ -1,18 +1,24 @@
 [package]
+name = "federation-authority"
+version.workspace = true
+edition.workspace = true
+description = "Local and replicated federation authority service assembly."
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lib]
 name = "authority"
-version = "0.2.0"
-edition = "2024"
-publish = false
 
 [features]
 consensus = ["dep:openraft", "journal/consensus"]
 
 [dependencies]
-protocol = { path = "../protocol" }
-identity = { path = "../identity" }
-state = { path = "../state" }
-node = { path = "../node" }
-journal = { path = "../journal" }
+protocol = { package = "federation-protocol", version = "0.2.0", path = "../protocol" }
+identity = { package = "federation-identity", version = "0.2.0", path = "../identity" }
+state = { package = "federation-state", version = "0.2.0", path = "../state" }
+node = { package = "federation-node", version = "0.2.0", path = "../node" }
+journal = { package = "federation-journal", version = "0.2.0", path = "../journal" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "io-util", "sync", "time", "signal"] }

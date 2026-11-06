@@ -1,11 +1,17 @@
 [package]
-name = "terminal-runtime"
-version = "0.2.0"
-edition = "2024"
-publish = false
+name = "federation-terminal-runtime"
+version.workspace = true
+edition.workspace = true
+description = "Terminal runtime assembly helpers for federation nodes."
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "terminal_runtime"
 
 [dependencies]
-node = { path = "../node" }
+node = { package = "federation-node", version = "0.2.0", path = "../node" }
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "io-util", "sync", "time", "signal"] }

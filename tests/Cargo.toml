@@ -1,20 +1,24 @@
 [package]
 name = "union-tests"
-version = "0.2.0"
-edition = "2024"
 publish = false
+version.workspace = true
+edition.workspace = true
+description = "Cross-library acceptance tests for the federation workspace."
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
 
 [features]
 consensus = ["authority/consensus"]
 
 [dependencies]
-authority = { path = "../crates/authority" }
-journal = { path = "../crates/journal" }
-node = { path = "../crates/node" }
-client = { path = "../crates/client", features = ["documents", "rooms"] }
-identity = { path = "../crates/identity" }
-state = { path = "../crates/state" }
-protocol = { path = "../crates/protocol" }
+authority = { package = "federation-authority", version = "0.2.0", path = "../crates/authority" }
+journal = { package = "federation-journal", version = "0.2.0", path = "../crates/journal" }
+node = { package = "federation-node", version = "0.2.0", path = "../crates/node" }
+client = { package = "federation-client", version = "0.2.0", path = "../crates/client", features = ["documents", "rooms"] }
+identity = { package = "federation-identity", version = "0.2.0", path = "../crates/identity" }
+state = { package = "federation-state", version = "0.2.0", path = "../crates/state" }
+protocol = { package = "federation-protocol", version = "0.2.0", path = "../crates/protocol" }
 
 [dev-dependencies]
 multibase = "0.9"

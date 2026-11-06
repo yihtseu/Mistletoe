@@ -1,11 +1,17 @@
 [package]
-name = "llm-gateway"
-version = "0.1.0"
-edition = "2024"
-publish = false
+name = "federation-llm-gateway"
+version.workspace = true
+edition.workspace = true
+description = "Server-local AI provider execution for federated applications."
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "llm_gateway"
 
 [dependencies]
-protocol = { path = "../protocol" }
+protocol = { package = "federation-protocol", version = "0.2.0", path = "../protocol" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"

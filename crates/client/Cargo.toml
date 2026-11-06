@@ -1,20 +1,26 @@
 [package]
+name = "federation-client"
+version.workspace = true
+edition.workspace = true
+description = "Native clients for governance, AI requests, and federated operations."
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lib]
 name = "client"
-version = "0.2.0"
-edition = "2024"
-publish = false
 
 [features]
 documents = ["events/documents"]
 rooms = []
 
 [dependencies]
-events = { path = "../events", default-features = false }
-protocol = { path = "../protocol" }
-identity = { path = "../identity" }
-node = { path = "../node" }
-state = { path = "../state" }
-authority = { path = "../authority" }
+events = { package = "federation-events", version = "0.2.0", path = "../events", default-features = false }
+protocol = { package = "federation-protocol", version = "0.2.0", path = "../protocol" }
+identity = { package = "federation-identity", version = "0.2.0", path = "../identity" }
+node = { package = "federation-node", version = "0.2.0", path = "../node" }
+state = { package = "federation-state", version = "0.2.0", path = "../state" }
+authority = { package = "federation-authority", version = "0.2.0", path = "../authority" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "io-util", "sync", "time", "signal"] }

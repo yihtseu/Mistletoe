@@ -1,13 +1,19 @@
 [package]
+name = "federation-node"
+version.workspace = true
+edition.workspace = true
+description = "Authenticated federation service transport, discovery, and admission."
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lib]
 name = "node"
-version = "0.2.0"
-edition = "2024"
-publish = false
 
 [dependencies]
-protocol = { path = "../protocol" }
-identity = { path = "../identity" }
-journal = { path = "../journal" }
+protocol = { package = "federation-protocol", version = "0.2.0", path = "../protocol" }
+identity = { package = "federation-identity", version = "0.2.0", path = "../identity" }
+journal = { package = "federation-journal", version = "0.2.0", path = "../journal" }
 serde_json = "1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "io-util", "sync", "time", "signal"] }
 libp2p = { version = "0.57", features = ["tokio", "tcp", "quic", "noise", "yamux", "identify", "ping", "relay", "dcutr", "macros", "kad", "mdns", "autonat", "dns"] }

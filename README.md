@@ -6,6 +6,53 @@ A library-only Cargo workspace for JLUCraft identity, protocol, governance, netw
 
 The protocol schema is defined in `crates/protocol/src/lib.rs`. Libraries live in `crates/`; cross-library acceptance inputs live in `tests/`. `events` provides office records and `client` provides general native clients. Game composition lives in the service host. Keep this checkout adjacent to its active consumers: `federated-server` and `FollyLauncher`. Retain the retired `union-manager` checkout for migration reference and source contract checks.
 
+## Packages and versions
+
+The twelve library packages share version `0.2.0`, Rust edition 2024, and the
+workspace license and repository metadata. The minimum Rust version is `1.89.0`,
+inferred from the highest declared requirement in the current locked dependency
+graph, `uuid 1.28.0`. Validation uses Rust `1.99.1`; the minimum toolchain has not
+been tested separately.
+
+| Package | Rust library name |
+| --- | --- |
+| `federation-protocol` | `protocol` |
+| `federation-identity` | `identity` |
+| `federation-state` | `state` |
+| `federation-journal` | `journal` |
+| `federation-node` | `node` |
+| `federation-authority` | `authority` |
+| `federation-client` | `client` |
+| `federation-events` | `events` |
+| `federation-flows` | `flows` |
+| `federation-llm-gateway` | `llm_gateway` |
+| `federation-terminal-runtime` | `terminal_runtime` |
+| `federation` | `federation` |
+
+Package names identify crates.io artifacts; `[lib].name` preserves existing Rust
+imports. Keep the dependency key as the existing name and select the package
+For a sibling checkout, use:
+
+```toml
+[dependencies]
+protocol = { package = "federation-protocol", version = "0.2.0", path = "../union-core/crates/protocol" }
+federation = { version = "0.2.0", path = "../union-core/crates/federation" }
+```
+
+This keeps `use protocol::Namespace` and `use federation::Federation` unchanged.
+The path selects local source, while the version checks compatibility and remains
+in the packaged dependency declaration. For registry use, omit `path` and retain
+the dependency key, package, and version. Hyphenated dependency keys such as
+`llm-gateway` are spelled with underscores in Rust imports.
+
+Library releases move together using the shared workspace version. During the
+`0.2` series, compatible fixes use patch versions and incompatible API changes
+advance the minor version. Internal library dependencies carry the same version
+requirement as the workspace release. `union-tests` is the acceptance harness,
+keeps its existing package name, and is excluded from the library release set.
+Release validation does not publish packages. The existing GPL-3.0 `LICENSE`
+file must be reconciled with the MIT package metadata before actual publication.
+
 ## Protocol namespaces
 
 `protocol::Namespace` contains an organization prefix and a numeric version.

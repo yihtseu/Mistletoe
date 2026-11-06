@@ -1,8 +1,14 @@
 [package]
+name = "federation-protocol"
+version.workspace = true
+edition.workspace = true
+description = "Canonical federation protocol schema and transport-independent errors."
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lib]
 name = "protocol"
-version = "0.2.0"
-edition = "2024"
-publish = false
 
 [dependencies]
 futures = "0.3"

@@ -1,16 +1,22 @@
 [package]
 name = "federation"
-version = "0.2.0"
-edition = "2024"
-publish = false
+version.workspace = true
+edition.workspace = true
+description = "Library assembly for a local identity and governance authority."
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "federation"
 
 [dependencies]
-protocol = { path = "../protocol" }
-identity = { path = "../identity" }
-state = { path = "../state" }
-journal = { path = "../journal" }
-node = { path = "../node" }
-authority = { path = "../authority" }
+protocol = { package = "federation-protocol", version = "0.2.0", path = "../protocol" }
+identity = { package = "federation-identity", version = "0.2.0", path = "../identity" }
+state = { package = "federation-state", version = "0.2.0", path = "../state" }
+journal = { package = "federation-journal", version = "0.2.0", path = "../journal" }
+node = { package = "federation-node", version = "0.2.0", path = "../node" }
+authority = { package = "federation-authority", version = "0.2.0", path = "../authority" }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
 
 [dev-dependencies]
