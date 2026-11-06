@@ -359,7 +359,8 @@ pub struct OpsRequest {
 pub struct OpsDelegation {
     pub envelope: McpEnvelope,
     pub tool: String,
-    pub arguments: serde_json::Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arguments: Option<serde_json::Value>,
 }
 
 pub const MCP_ENVELOPE_DOMAIN: &[u8] = b"jlucraft/mcp/envelope/1\0";

@@ -15,11 +15,12 @@ const NOW: u64 = 1_700_000_000_000;
 // Independently generated offline with Python cryptography Ed25519, seed 00..1f.
 const SIGNER: &str = "12D3KooWA4Xop1JaT3MHxwYMkCepYsv4iPVopMXwCz5iHYdBfeSB";
 const PUBLIC_KEY: &str = "CAESIAOhB7/zzhC+HXDdGOdLwJln5NYwm6UNXx3chmQSVTG4";
-const DIGEST: &str = "05aafe32e69dab0e13f63e19b66a11a5ea97e8afe276b52701ed85e408a756f0";
+const DIGEST: &str = "38be229e778349a0af5d7bc0e1f08f259d2f394d0c79281a8635cc4fb2945d7e";
 const SIGNATURE: &str =
-    "PNNtVcVOneYGz7hMYzbzU9cW2mVR6zRO4vtWQB5GnwMuCzH9tTiVJXaHX/6Pj35jkYJtwM6FGj+hPnudklqHBQ==";
-const CANONICAL_REQUEST: &str = r#"{"method":"tools/call","params":{"arguments":{"a":"吉林大学","z":[3,{"a":-2,"b":true}]},"name":"status"}}"#;
-const CANONICAL_CLAIMS: &str = r#"{"signer":"12D3KooWA4Xop1JaT3MHxwYMkCepYsv4iPVopMXwCz5iHYdBfeSB","public_key":"CAESIAOhB7/zzhC+HXDdGOdLwJln5NYwm6UNXx3chmQSVTG4","aud":{"gateway":"gateway-1","peer":"peer-1","service":"ops","tool":"status"},"iat_ms":1700000000000,"exp_ms":1700000060000,"nonce":"offline-vector-0001","digest":"05aafe32e69dab0e13f63e19b66a11a5ea97e8afe276b52701ed85e408a756f0"}"#;
+    "77b6PHI3CYQzxYe2hyc9aFVqxgUW29TT1shhy5FlBN1Ros8f+pyQxMhMuXcQjxV2drC35o9MqO5P3igRAk9GCA==";
+const CANONICAL_REQUEST: &str =
+    r#"{"method":"status","params":{"arguments":{"a":"吉林大学","z":[3,{"a":-2,"b":true}]}}}"#;
+const CANONICAL_CLAIMS: &str = r#"{"signer":"12D3KooWA4Xop1JaT3MHxwYMkCepYsv4iPVopMXwCz5iHYdBfeSB","public_key":"CAESIAOhB7/zzhC+HXDdGOdLwJln5NYwm6UNXx3chmQSVTG4","aud":{"gateway":"gateway-1","peer":"peer-1","service":"ops","tool":"status"},"iat_ms":1700000000000,"exp_ms":1700000060000,"nonce":"offline-vector-0001","digest":"38be229e778349a0af5d7bc0e1f08f259d2f394d0c79281a8635cc4fb2945d7e"}"#;
 
 fn identity(seed: [u8; 32]) -> Identity {
     let key = Keypair::ed25519_from_bytes(seed).unwrap();
@@ -28,10 +29,10 @@ fn identity(seed: [u8; 32]) -> Identity {
 
 fn fixture() -> (Identity, Value, McpClaims) {
     let identity = identity(std::array::from_fn(|i| i as u8));
-    let request = json!({
-        "jsonrpc": "2.0", "id": 7, "method": "tools/call",
-        "params": {"name": "status", "arguments": {"z": [3, {"b": true, "a": -2}], "a": "吉林大学"}}
-    });
+    let request = mcp::canonical_request(
+        "status",
+        Some(&json!({"z": [3, {"b": true, "a": -2}], "a": "吉林大学"})),
+    );
     let claims = McpClaims {
         signer: SIGNER.into(),
         public_key: PUBLIC_KEY.into(),
@@ -69,10 +70,7 @@ fn mcp_envelope_offline_vector() {
         Base::Base64Pad.encode(identity.public_key().encode_protobuf()),
         PUBLIC_KEY
     );
-    assert_eq!(
-        mcp::canonical_request(&request).unwrap(),
-        CANONICAL_REQUEST.as_bytes()
-    );
+    assert_eq!(serde_json::to_string(&request).unwrap(), CANONICAL_REQUEST);
     assert_eq!(mcp::request_digest(&request).unwrap(), DIGEST);
     assert_eq!(
         serde_json::to_vec(&claims).unwrap(),
@@ -231,23 +229,21 @@ fn mcp_envelope_digest_mismatch_does_not_reserve_nonce() {
 }
 
 #[test]
-fn mcp_envelope_recursive_sort_and_meta_exclusion() {
+fn mcp_envelope_recursive_sort_preserves_nested_metadata() {
     let (_, mut request, _) = fixture();
-    request["params"]["_meta"] = json!({"signature": "ignored", "nested": [1.5]});
     request["id"] = json!(999);
     assert_eq!(mcp::request_digest(&request).unwrap(), DIGEST);
     request["params"]["arguments"]["_meta"] = json!("included");
     assert_ne!(mcp::request_digest(&request).unwrap(), DIGEST);
-    let ordered: Value =
-        serde_json::from_str(r#"{"method":"m","params":{"z":[{"z":0,"a":1}],"a":{"z":2,"a":3}}}"#)
-            .unwrap();
+    let arguments: Value =
+        serde_json::from_str(r#"{"z":[{"z":0,"a":1}],"a":{"z":2,"a":3}}"#).unwrap();
     assert_eq!(
-        mcp::canonical_request(&ordered).unwrap(),
-        br#"{"method":"m","params":{"a":{"a":3,"z":2},"z":[{"a":1,"z":0}]}}"#
+        serde_json::to_string(&mcp::canonical_request("m", Some(&arguments))).unwrap(),
+        r#"{"method":"m","params":{"arguments":{"a":{"a":3,"z":2},"z":[{"a":1,"z":0}]}}}"#
     );
     assert_eq!(
-        mcp::canonical_request(&json!({"method":"ping"})).unwrap(),
-        br#"{"method":"ping","params":null}"#
+        mcp::canonical_request("ping", None),
+        json!({"method":"ping","params":{}})
     );
 }
 
@@ -259,7 +255,7 @@ fn mcp_envelope_rejects_floats_and_json_rpc_batches() {
         json!([1e30]),
     ] {
         assert!(matches!(
-            mcp::request_digest(&json!({"method": "m", "params": params})),
+            mcp::request_digest(&mcp::canonical_request("m", Some(&params))),
             Err(Error::Format(_))
         ));
     }
@@ -276,6 +272,32 @@ fn mcp_envelope_rejects_floats_and_json_rpc_batches() {
         ));
     }
     assert!(mcp::request_digest(&json!({"method":"m","params":[i64::MIN,u64::MAX]})).is_ok());
+}
+
+#[test]
+fn mcp_envelope_omitted_and_empty_arguments_have_distinct_commitments() {
+    let (identity, _, mut claims) = fixture();
+    let omitted = mcp::canonical_request("status", None);
+    let empty = mcp::canonical_request("status", Some(&json!({})));
+    assert_eq!(omitted, json!({"method": "status", "params": {}}));
+    assert_eq!(
+        empty,
+        json!({"method": "status", "params": {"arguments": {}}})
+    );
+    assert_ne!(
+        mcp::request_digest(&omitted).unwrap(),
+        mcp::request_digest(&empty).unwrap()
+    );
+    for (request, other) in [(&omitted, &empty), (&empty, &omitted)] {
+        claims.digest = mcp::request_digest(request).unwrap();
+        let envelope = mcp::sign(claims.clone(), &identity).unwrap();
+        let cache = ReplayCache::default();
+        assert_eq!(
+            mcp::verify(&envelope, NOW, &expected(other, &cache)),
+            Err(Error::Digest)
+        );
+        mcp::verify(&envelope, NOW, &expected(request, &cache)).unwrap();
+    }
 }
 
 #[test]

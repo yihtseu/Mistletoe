@@ -16,10 +16,19 @@ Clock drift must not exceed the fixed 30-second replay retention after expiry.
 
 Headers use unpadded base64url with a 4 KiB encoded limit. Public keys use
 protobuf Ed25519 keys in standard padded base64; signatures use the same base64
-alphabet. Request commitments recursively sort JSON keys, reject floating-point
-parameters and batches, and omit only `params._meta`. Missing params becomes null.
+alphabet. `identity::mcp_envelope::canonical_request(method, arguments)` is the
+shared commitment constructor. It recursively sorts keys and returns
+`{"method": method, "params": {"arguments": arguments}}`, omitting `arguments`
+when absent. For MCP tool calls, use the tool name as `method` and preserve the
+presence of the original `params.arguments`; other RPC methods use their params
+as arguments. Callers remove only `params._meta` before construction; nested
+`_meta` keys remain signed. Hash the constructor's output with `request_digest`,
+which rejects floating-point parameters and batches. Missing arguments and an
+explicit empty object have different digests.
 HTTP integration is left to consumers. `OpsRequest.delegation` optionally holds
-an envelope, tool name, and arguments. `client::ops::tool_request` is the shared
+an envelope, tool name, and optional arguments. An absent arguments field is
+omitted during serialization and remains absent for digest verification; only
+tool mapping substitutes `{}`. `client::ops::tool_request` is the shared
 strict mapping from MCP operations tools to `OpsOp`; requests without delegation
 retain their existing JSON shape. Operations audit records can carry optional
 `relay` and `nonce` fields.

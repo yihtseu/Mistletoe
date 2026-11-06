@@ -252,9 +252,20 @@ pub fn verify(envelope: &McpEnvelope, now_ms: u64, expected: &Expected<'_>) -> R
     Ok(Verified { claims: c.clone() })
 }
 
-/// Canonical commitment for one JSON-RPC request. Only params._meta is omitted;
-/// nested keys named _meta remain part of the request. Missing params becomes null.
-pub fn canonical_request(request: &Value) -> Result<Vec<u8>> {
+/// Canonical commitment for a method or tool and its optional arguments.
+/// Callers remove transport metadata first. Omission stays distinct from `{}`.
+pub fn canonical_request(method: &str, arguments: Option<&Value>) -> Value {
+    let mut params = serde_json::Map::new();
+    if let Some(arguments) = arguments {
+        params.insert("arguments".into(), arguments.clone());
+    }
+    let mut request = serde_json::json!({"method": method, "params": params});
+    request.sort_all_objects();
+    request
+}
+
+// Encode a commitment with recursively sorted keys and integer-only numbers.
+fn request_bytes(request: &Value) -> Result<Vec<u8>> {
     let request = request
         .as_object()
         .ok_or(Error::Format("expected one JSON-RPC request, not a batch"))?;
@@ -263,12 +274,9 @@ pub fn canonical_request(request: &Value) -> Result<Vec<u8>> {
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
         .ok_or(Error::Format("request method"))?;
-    let mut params = request.get("params").cloned().unwrap_or(Value::Null);
-    match &mut params {
-        Value::Object(map) => {
-            map.remove("_meta");
-        }
-        Value::Array(_) | Value::Null => {}
+    let params = request.get("params").cloned().unwrap_or(Value::Null);
+    match &params {
+        Value::Object(_) | Value::Array(_) | Value::Null => {}
         _ => return Err(Error::Format("request params")),
     }
     let mut bytes = b"{\"method\":".to_vec();
@@ -314,5 +322,5 @@ fn canonical_value(value: &Value, bytes: &mut Vec<u8>) -> Result<()> {
 }
 
 pub fn request_digest(request: &Value) -> Result<String> {
-    Ok(protocol::digest(&canonical_request(request)?))
+    Ok(protocol::digest(&request_bytes(request)?))
 }
