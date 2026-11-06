@@ -300,13 +300,38 @@ impl TrustState {
                 self.revoked_memberships.remove(&membership);
             }
             TrustAction::RevokeMembership { member, club } => {
-                if !self.chair(club, signers)
-                    || !self.memberships.remove(&(member.clone(), club.clone()))
-                {
+                if !self.chair(club, signers) {
                     return Err(Error::Denied);
                 }
-                self.revoked_memberships
-                    .insert((member.clone(), club.clone()));
+                let membership = (member.clone(), club.clone());
+                if !self.memberships.remove(&membership) {
+                    return if self.revoked_memberships.contains(&membership) {
+                        Ok(())
+                    } else {
+                        Err(Error::Denied)
+                    };
+                }
+                self.revoked_memberships.insert(membership);
+                let last_membership = !self.memberships.iter().any(|(m, _)| m == member);
+                if last_membership {
+                    // Losing the final membership revokes the identity's remaining access.
+                    if let Some(devices) = self.members.get_mut(member) {
+                        self.revoked_devices.extend(std::mem::take(devices));
+                    }
+                }
+                // Membership loss revokes this club's grants even while devices remain active.
+                for permission in self.permissions.values_mut() {
+                    if permission.member == *member
+                        && !permission.revoked
+                        && (last_membership
+                            || self
+                                .services
+                                .get(&permission.service)
+                                .is_some_and(|service| service.club == *club))
+                    {
+                        permission.revoked = true;
+                    }
+                }
             }
             TrustAction::BindGameProfile {
                 member,

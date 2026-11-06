@@ -10,6 +10,312 @@ struct Fixture {
     genesis: TrustGenesis,
     state: TrustState,
 }
+
+fn membership_revocation_fixture() -> (Fixture, [Identity; 2], Identity) {
+    let mut f = Fixture::new();
+    let devices = [Identity::generate(), Identity::generate()];
+    let host = Identity::generate();
+    f.member("person", &devices[0]);
+    let record = f.record(
+        TrustAction::BindDevice {
+            member: "person".into(),
+            device: devices[1].peer_id().to_string(),
+        },
+        &[&devices[0], &devices[1]],
+    );
+    f.state.apply(&record).unwrap();
+    for (service, club) in [("ops", "club-0"), ("office", "club-1")] {
+        let record = f.record(
+            TrustAction::RegisterService {
+                service: service.into(),
+                audience: host.peer_id().to_string(),
+                club: club.into(),
+            },
+            &[&f.roots[0], &f.roots[1], &host],
+        );
+        f.state.apply(&record).unwrap();
+    }
+    for (id, member, service) in [
+        ("ops-access", "person", "ops"),
+        ("office-access", "person", "office"),
+        ("old-access", "person", "ops"),
+        ("unrelated-ops-access", "founder-0", "ops"),
+        ("unrelated-access", "founder-1", "office"),
+    ] {
+        let record = f.record(
+            TrustAction::GrantPermission {
+                id: id.into(),
+                member: member.into(),
+                service: service.into(),
+                permission: "manage".into(),
+            },
+            &[&f.roots[0], &f.roots[1]],
+        );
+        f.state.apply(&record).unwrap();
+    }
+    let record = f.record(
+        TrustAction::RevokePermission {
+            id: "old-access".into(),
+        },
+        &[&f.roots[0]],
+    );
+    f.state.apply(&record).unwrap();
+    (f, devices, host)
+}
+
+#[test]
+fn last_membership_revocation_cascades_to_all_devices_and_permissions() {
+    let (mut f, devices, host) = membership_revocation_fixture();
+    let before = serde_json::to_value(&f.state).unwrap();
+    for device in &devices {
+        for service in ["ops", "office"] {
+            assert!(f.state.permits(
+                &device.peer_id().to_string(),
+                &host.peer_id().to_string(),
+                service,
+                "manage"
+            ));
+        }
+    }
+    let record = f.record(
+        TrustAction::RevokeMembership {
+            member: "person".into(),
+            club: "club-0".into(),
+        },
+        &[&f.roots[0]],
+    );
+    f.state.apply(&record).unwrap();
+    assert!(f.state.clubs("person").is_empty());
+    assert!(f.state.members()["person"].is_empty());
+    let after = serde_json::to_value(&f.state).unwrap();
+    assert_eq!(
+        before.as_object().unwrap().keys().collect::<Vec<_>>(),
+        after.as_object().unwrap().keys().collect::<Vec<_>>()
+    );
+    for device in &devices {
+        let device = device.peer_id().to_string();
+        assert_eq!(f.state.member_for_device(&device), None);
+        assert!(
+            after["revoked_devices"]
+                .as_array()
+                .unwrap()
+                .contains(&device.clone().into())
+        );
+        for service in ["ops", "office"] {
+            assert!(
+                !f.state
+                    .permits(&device, &host.peer_id().to_string(), service, "manage")
+            );
+        }
+    }
+    for id in ["ops-access", "office-access", "old-access"] {
+        let mut expected = before["permissions"][id].clone();
+        expected["revoked"] = true.into();
+        assert_eq!(after["permissions"][id], expected);
+    }
+    assert_eq!(
+        after["permissions"]["unrelated-access"],
+        before["permissions"]["unrelated-access"]
+    );
+    assert!(f.state.permits(
+        &f.roots[1].peer_id().to_string(),
+        &host.peer_id().to_string(),
+        "office",
+        "manage"
+    ));
+    assert_eq!(
+        f.state.checkpoint().head,
+        digest(&serde_json::to_vec(&record).unwrap())
+    );
+}
+
+#[test]
+fn partial_membership_revocation_revokes_only_that_clubs_permissions() {
+    let (mut f, devices, host) = membership_revocation_fixture();
+    let record = f.record(
+        TrustAction::ConfirmMember {
+            member: "person".into(),
+            club: "club-1".into(),
+            device: None,
+            evidence: "manual".into(),
+            verifier: None,
+        },
+        &[&f.roots[1]],
+    );
+    f.state.apply(&record).unwrap();
+    let before = serde_json::to_value(&f.state).unwrap();
+    let mut previous = None;
+    // Repeating a partial revocation must also preserve access in the remaining club.
+    for _ in 0..2 {
+        let record = f.record(
+            TrustAction::RevokeMembership {
+                member: "person".into(),
+                club: "club-0".into(),
+            },
+            &[&f.roots[0]],
+        );
+        f.state.apply(&record).unwrap();
+        assert!(!f.state.is_member("person", "club-0"));
+        assert!(f.state.is_member("person", "club-1"));
+        let after = serde_json::to_value(&f.state).unwrap();
+        for field in ["members", "devices", "revoked_devices"] {
+            assert_eq!(after[field], before[field], "{field}");
+        }
+        let mut expected = before["permissions"].clone();
+        for id in ["ops-access", "old-access"] {
+            expected[id]["revoked"] = true.into();
+        }
+        assert_eq!(after["permissions"], expected);
+        assert_eq!(
+            f.state.checkpoint().head,
+            digest(&serde_json::to_vec(&record).unwrap())
+        );
+        let mut facts = after.clone();
+        facts.as_object_mut().unwrap().remove("checkpoint");
+        if let Some(previous) = &previous {
+            assert_eq!(&facts, previous);
+        }
+        previous = Some(facts);
+        for device in &devices {
+            assert_eq!(
+                f.state.member_for_device(&device.peer_id().to_string()),
+                Some("person")
+            );
+            for (service, allowed) in [("ops", false), ("office", true)] {
+                assert_eq!(
+                    f.state.permits(
+                        &device.peer_id().to_string(),
+                        &host.peer_id().to_string(),
+                        service,
+                        "manage"
+                    ),
+                    allowed
+                );
+            }
+        }
+    }
+    let record = f.record(
+        TrustAction::RevokeMembership {
+            member: "person".into(),
+            club: "club-1".into(),
+        },
+        &[&f.roots[1]],
+    );
+    f.state.apply(&record).unwrap();
+    for device in &devices {
+        assert_eq!(
+            f.state.member_for_device(&device.peer_id().to_string()),
+            None
+        );
+        assert!(!f.state.permits(
+            &device.peer_id().to_string(),
+            &host.peer_id().to_string(),
+            "ops",
+            "manage"
+        ));
+    }
+    let after = serde_json::to_value(&f.state).unwrap();
+    for id in ["ops-access", "office-access", "old-access"] {
+        assert_eq!(after["permissions"][id]["revoked"], true);
+    }
+}
+
+#[test]
+fn partial_chair_membership_revocation_revokes_club_service_access() {
+    let (mut f, _, host) = membership_revocation_fixture();
+    let record = f.record(
+        TrustAction::ConfirmMember {
+            member: "founder-0".into(),
+            club: "club-1".into(),
+            device: None,
+            evidence: "manual".into(),
+            verifier: None,
+        },
+        &[&f.roots[1]],
+    );
+    f.state.apply(&record).unwrap();
+    let record = f.record(
+        TrustAction::GrantPermission {
+            id: "chair-office-access".into(),
+            member: "founder-0".into(),
+            service: "office".into(),
+            permission: "manage".into(),
+        },
+        &[&f.roots[1]],
+    );
+    f.state.apply(&record).unwrap();
+    let device = f.roots[0].peer_id().to_string();
+    let audience = host.peer_id().to_string();
+    assert!(f.state.permits(&device, &audience, "ops", "manage"));
+    assert!(f.state.permits(&device, &audience, "office", "manage"));
+    let record = f.record(
+        TrustAction::RevokeMembership {
+            member: "founder-0".into(),
+            club: "club-0".into(),
+        },
+        &[&f.roots[0]],
+    );
+    f.state.apply(&record).unwrap();
+    assert!(!f.state.is_member("founder-0", "club-0"));
+    assert!(f.state.is_member("founder-0", "club-1"));
+    assert_eq!(f.state.member_for_device(&device), Some("founder-0"));
+    assert!(!f.state.permits(&device, &audience, "ops", "manage"));
+    assert!(f.state.permits(&device, &audience, "office", "manage"));
+    let after = serde_json::to_value(&f.state).unwrap();
+    assert_eq!(
+        after["permissions"]["unrelated-ops-access"]["revoked"],
+        true
+    );
+    assert_eq!(after["permissions"]["ops-access"]["revoked"], false);
+    assert_eq!(
+        after["permissions"]["chair-office-access"]["revoked"],
+        false
+    );
+    assert_eq!(f.state.chairs()["club-0"], "founder-0");
+}
+
+#[test]
+fn membership_revocation_is_idempotent_and_still_requires_the_club_chair() {
+    let (mut f, _, _) = membership_revocation_fixture();
+    let action = TrustAction::RevokeMembership {
+        member: "person".into(),
+        club: "club-0".into(),
+    };
+    let record = f.record(action.clone(), &[&f.roots[0]]);
+    f.state.apply(&record).unwrap();
+    let mut before = serde_json::to_value(&f.state).unwrap();
+    let record = f.record(action.clone(), &[&f.roots[1]]);
+    assert!(f.state.apply(&record).is_err());
+    assert_eq!(serde_json::to_value(&f.state).unwrap(), before);
+    let record = f.record(
+        TrustAction::RevokeMembership {
+            member: "unknown".into(),
+            club: "club-0".into(),
+        },
+        &[&f.roots[0]],
+    );
+    assert!(f.state.apply(&record).is_err());
+    assert_eq!(serde_json::to_value(&f.state).unwrap(), before);
+    let record = f.record(action, &[&f.roots[0]]);
+    f.state.apply(&record).unwrap();
+    assert_eq!(
+        f.state.checkpoint().sequence,
+        before["checkpoint"]["sequence"].as_u64().unwrap() + 1
+    );
+    assert_eq!(
+        f.state.checkpoint().head,
+        digest(&serde_json::to_vec(&record).unwrap())
+    );
+    let mut after = serde_json::to_value(&f.state).unwrap();
+    before.as_object_mut().unwrap().remove("checkpoint");
+    after.as_object_mut().unwrap().remove("checkpoint");
+    assert_eq!(after, before);
+    assert_eq!(
+        digest(&serde_json::to_vec(&after).unwrap()),
+        digest(&serde_json::to_vec(&before).unwrap())
+    );
+}
+
 impl Fixture {
     fn new() -> Self {
         let roots: Vec<_> = (0..3).map(|_| Identity::generate()).collect();
@@ -107,6 +413,17 @@ fn stable_identity_separate_membership_permissions_and_chair_authority() {
     let host = Identity::generate();
     f.member("member-a", &old);
     let r = f.record(
+        TrustAction::ConfirmMember {
+            member: "member-a".into(),
+            club: "club-1".into(),
+            device: None,
+            evidence: "manual".into(),
+            verifier: None,
+        },
+        &[&f.roots[1]],
+    );
+    f.state.apply(&r).unwrap();
+    let r = f.record(
         TrustAction::RegisterService {
             service: "ops".into(),
             audience: host.peer_id().to_string(),
@@ -160,7 +477,7 @@ fn stable_identity_separate_membership_permissions_and_chair_authority() {
         &[&f.roots[0]],
     );
     f.state.apply(&r).unwrap();
-    assert!(f.state.permits(
+    assert!(!f.state.permits(
         &new.peer_id().to_string(),
         &host.peer_id().to_string(),
         "ops",
@@ -234,8 +551,22 @@ fn signatures_bind_history_and_automatic_verifier_cannot_restore_revoked_members
     f.state.apply(&r).unwrap();
     let r = f.record(action.clone(), &[&verifier, &member]);
     assert!(f.state.apply(&r).is_err());
-    let r = f.record(action, &[&f.roots[0], &member]);
+    let r = f.record(
+        TrustAction::ConfirmMember {
+            member: "person".into(),
+            club: "club-0".into(),
+            device: None,
+            evidence: "manual".into(),
+            verifier: None,
+        },
+        &[&f.roots[0]],
+    );
     f.state.apply(&r).unwrap();
+    assert!(f.state.is_member("person", "club-0"));
+    assert_eq!(
+        f.state.member_for_device(&member.peer_id().to_string()),
+        None
+    );
     let r = f.record(
         TrustAction::BindDevice {
             member: "founder-1".into(),
@@ -269,11 +600,13 @@ fn durable_prefix_rejects_rollback_fork_and_partial_tail() {
     log.append(r).unwrap();
     log.mark_current().unwrap();
     let checkpoint = log.state().checkpoint().clone();
+    let state = serde_json::to_vec(log.state()).unwrap();
     let bytes = std::fs::read(&path).unwrap();
     drop(log);
     assert!(view.state().is_err());
     let log = TrustLog::open(&path, &f.genesis, &pin).unwrap();
     assert_eq!(log.state().checkpoint(), &checkpoint);
+    assert_eq!(serde_json::to_vec(log.state()).unwrap(), state);
     drop(log);
     std::fs::write(&path, b"").unwrap();
     assert!(TrustLog::open(&path, &f.genesis, &pin).is_err());
