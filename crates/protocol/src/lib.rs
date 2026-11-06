@@ -350,6 +350,16 @@ impl OpsOp {
 #[serde(deny_unknown_fields)]
 pub struct OpsRequest {
     pub op: OpsOp,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delegation: Option<OpsDelegation>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OpsDelegation {
+    pub envelope: McpEnvelope,
+    pub tool: String,
+    pub arguments: serde_json::Value,
 }
 
 pub const MCP_ENVELOPE_DOMAIN: &[u8] = b"jlucraft/mcp/envelope/1\0";
@@ -546,6 +556,10 @@ pub struct OpsJob {
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OpsAuditRecord {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nonce: Option<String>,
     pub timestamp_ms: u64,
     pub actor: String,
     pub action: String,
@@ -634,7 +648,10 @@ mod tests {
                 instance: "a".into(),
             },
         ] {
-            let request = OpsRequest { op };
+            let request = OpsRequest {
+                delegation: None,
+                op,
+            };
             let json = serde_json::to_string(&request).unwrap();
             let parsed: OpsRequest = serde_json::from_str(&json).unwrap();
             assert_eq!(request, parsed);
@@ -642,13 +659,41 @@ mod tests {
     }
 
     #[test]
+    fn ops_legacy_request_and_audit_omit_delegation_metadata() {
+        let request: OpsRequest =
+            serde_json::from_str(r#"{"op":{"op":"list_instances"}}"#).unwrap();
+        assert_eq!(request.delegation, None);
+        assert_eq!(
+            serde_json::to_string(&request).unwrap(),
+            r#"{"op":{"op":"list_instances"}}"#
+        );
+        let legacy = serde_json::json!({
+            "timestamp_ms": 1, "actor": "device", "action": "start",
+            "request_digest": "digest", "success": true,
+        });
+        let record: OpsAuditRecord = serde_json::from_value(legacy.clone()).unwrap();
+        assert_eq!((record.relay.clone(), record.nonce.clone()), (None, None));
+        assert_eq!(serde_json::to_value(&record).unwrap(), legacy);
+        let mut delegated = record;
+        delegated.relay = Some("gateway".into());
+        delegated.nonce = Some("nonce".into());
+        assert_eq!(
+            serde_json::from_slice::<OpsAuditRecord>(&serde_json::to_vec(&delegated).unwrap())
+                .unwrap(),
+            delegated
+        );
+    }
+
+    #[test]
     fn ops_op_serializes_with_snake_case_tag() {
         let json = serde_json::to_string(&OpsRequest {
+            delegation: None,
             op: OpsOp::ListInstances {},
         })
         .unwrap();
         assert_eq!(json, r#"{"op":{"op":"list_instances"}}"#);
         let json = serde_json::to_string(&OpsRequest {
+            delegation: None,
             op: OpsOp::Restart {
                 instance: "a".into(),
             },
@@ -778,6 +823,7 @@ mod tests {
     #[test]
     fn ops_extended_operations_roundtrip() {
         let request = OpsRequest {
+            delegation: None,
             op: OpsOp::CreateBackup {
                 instance: "survival".into(),
                 label: "before update".into(),
