@@ -177,6 +177,10 @@ pub struct LlmAttachment {
 /// Game-independent instance binding, consumed by external adapters.
 pub const GAME_SESSION_FILE: &str = "union-game-session.json";
 pub const GAME_ADAPTER_VERSION: u32 = 1;
+/// Maximum number of player entries in one game activity report, inclusive.
+pub const MAX_REPORT_PLAYERS: usize = 256;
+/// Maximum UTF-8 JSON body size in bytes for one game activity report, inclusive.
+pub const MAX_REPORT_BYTES: usize = 512 * 1024;
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct GameSession {
@@ -250,14 +254,96 @@ pub struct DocumentChunk {
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum OpsOp {
     ListInstances {},
-    Status { instance: String },
-    Start { instance: String },
-    StartLeague { instance: String, league: String },
-    StopLeague { instance: String, league: String },
-    Stop { instance: String },
-    Restart { instance: String },
-    Kill { instance: String },
-    Logs { instance: String },
+    Status {
+        instance: String,
+    },
+    Start {
+        instance: String,
+    },
+    StartLeague {
+        instance: String,
+        league: String,
+    },
+    StopLeague {
+        instance: String,
+        league: String,
+    },
+    Stop {
+        instance: String,
+    },
+    Restart {
+        instance: String,
+    },
+    Kill {
+        instance: String,
+    },
+    Logs {
+        instance: String,
+    },
+    Capabilities {},
+    Metrics {
+        instance: Option<String>,
+    },
+    Command {
+        instance: String,
+        command: String,
+    },
+    ListJobs {
+        offset: u32,
+        limit: Option<u32>,
+    },
+    GetJob {
+        job: String,
+    },
+    ListAudit {
+        offset: u32,
+        limit: Option<u32>,
+    },
+    ListBackups {
+        instance: String,
+        offset: u32,
+        limit: Option<u32>,
+    },
+    CreateBackup {
+        instance: String,
+        label: String,
+        idempotency_key: String,
+    },
+    VerifyBackup {
+        instance: String,
+        backup: String,
+        idempotency_key: String,
+    },
+    RestoreBackup {
+        instance: String,
+        backup: String,
+        idempotency_key: String,
+    },
+    DeleteBackup {
+        instance: String,
+        backup: String,
+    },
+}
+impl OpsOp {
+    /// Whether the operation only queries existing instance, telemetry, job or backup data.
+    /// Lifecycle changes, console commands and backup jobs are not read-only, including
+    /// backup verification because it submits a job. Unlisted operations default to false.
+    /// This classification governs remembered-session reuse; servers must still enforce
+    /// operation-specific permissions, including log and audit access.
+    pub fn is_read_only(&self) -> bool {
+        matches!(
+            self,
+            Self::ListInstances { .. }
+                | Self::Status { .. }
+                | Self::Capabilities { .. }
+                | Self::Metrics { .. }
+                | Self::Logs { .. }
+                | Self::ListJobs { .. }
+                | Self::GetJob { .. }
+                | Self::ListAudit { .. }
+                | Self::ListBackups { .. }
+        )
+    }
 }
 /// The operation owns its target; there is no second, potentially conflicting instance field.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -297,7 +383,150 @@ pub struct OpsResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub logs: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
+    pub error: Option<OpsError>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<OpsCapabilities>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub metrics: Vec<OpsMetrics>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub jobs: Vec<OpsJob>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job: Option<OpsJob>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub backups: Vec<OpsBackup>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub audit: Vec<OpsAuditRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_offset: Option<u32>,
+}
+
+pub const OPS_PAGE_LIMIT: u32 = 50;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OpsErrorCode {
+    PermissionDenied,
+    InvalidRequest,
+    NotFound,
+    Busy,
+    InvalidState,
+    Conflict,
+    Timeout,
+    Failed,
+    Internal,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OpsError {
+    pub code: OpsErrorCode,
+    pub message: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OpsCapabilities {
+    pub persistent_jobs: bool,
+    pub metrics: bool,
+    pub console: bool,
+    pub backups: bool,
+    pub audit: bool,
+    pub max_command_bytes: usize,
+    pub max_page_limit: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OpsMetrics {
+    pub target: String,
+    pub timestamp_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_id: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_milli_percent: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub play_time_seconds: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub responsive: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_available_bytes: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OpsJobKind {
+    CreateBackup,
+    VerifyBackup,
+    RestoreBackup,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OpsJobState {
+    Queued,
+    Running,
+    Succeeded,
+    Failed,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OpsBackup {
+    pub id: String,
+    pub instance: String,
+    pub label: String,
+    pub created_at_ms: i64,
+    pub scope: String,
+    pub sha256: String,
+    pub original_size: u64,
+    pub compressed_size: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OpsJob {
+    pub id: String,
+    pub kind: OpsJobKind,
+    pub state: OpsJobState,
+    pub actor: String,
+    pub instance: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backup: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backup_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_backup: Option<OpsBackup>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub safety_backup: Option<OpsBackup>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified: Option<bool>,
+    pub created_ms: u64,
+    pub updated_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<OpsError>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotency_key: Option<String>,
+    pub request_digest: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OpsAuditRecord {
+    pub timestamp_ms: u64,
+    pub actor: String,
+    pub action: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    pub request_digest: String,
+    pub success: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<OpsErrorCode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
 }
 
 #[cfg(test)]
@@ -401,8 +630,7 @@ mod tests {
         let response = OpsResponse {
             ok: true,
             instances: vec![sample_instance()],
-            logs: None,
-            error: None,
+            ..Default::default()
         };
         let json = serde_json::to_string(&response).unwrap();
         assert_eq!(
@@ -419,17 +647,24 @@ mod tests {
             ok: false,
             instances: Vec::new(),
             logs: Some("booting...".into()),
-            error: Some("instance locked".into()),
+            error: Some(OpsError {
+                code: OpsErrorCode::Busy,
+                message: "instance locked".into(),
+            }),
+            ..Default::default()
         };
         let json = serde_json::to_string(&response).unwrap();
         assert_eq!(
             json,
-            r#"{"ok":false,"logs":"booting...","error":"instance locked"}"#
+            r#"{"ok":false,"logs":"booting...","error":{"code":"busy","message":"instance locked"}}"#
         );
         let parsed: OpsResponse = serde_json::from_str(&json).unwrap();
         assert!(!parsed.ok);
         assert_eq!(parsed.logs.as_deref(), Some("booting..."));
-        assert_eq!(parsed.error.as_deref(), Some("instance locked"));
+        assert_eq!(
+            parsed.error.as_ref().map(|error| error.message.as_str()),
+            Some("instance locked")
+        );
     }
 
     #[test]
@@ -505,6 +740,37 @@ mod tests {
             .unwrap()
             .description,
             None
+        );
+    }
+
+    #[test]
+    fn ops_extended_operations_roundtrip() {
+        let request = OpsRequest {
+            op: OpsOp::CreateBackup {
+                instance: "survival".into(),
+                label: "before update".into(),
+                idempotency_key: "request-1".into(),
+            },
+        };
+        let json = serde_json::to_string(&request).unwrap();
+        assert_eq!(serde_json::from_str::<OpsRequest>(&json).unwrap(), request);
+        let response = OpsResponse {
+            ok: true,
+            capabilities: Some(OpsCapabilities {
+                persistent_jobs: true,
+                metrics: true,
+                console: true,
+                backups: true,
+                audit: true,
+                max_command_bytes: 1024,
+                max_page_limit: OPS_PAGE_LIMIT,
+            }),
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&response).unwrap();
+        assert_eq!(
+            serde_json::from_str::<OpsResponse>(&json).unwrap(),
+            response
         );
     }
 

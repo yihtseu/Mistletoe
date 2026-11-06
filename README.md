@@ -17,4 +17,6 @@ cargo clippy --all-targets --locked -- -D warnings
 cargo test --locked
 ```
 
+Run `python3 scripts/check-contracts.py` to verify all six cross-language mirrors against the protocol authority; use `python3 scripts/check-contracts.py --self-test` to test the checker in isolation.
+
 Read [AGENTS.md](AGENTS.md) before making changes.
