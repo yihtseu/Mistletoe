@@ -17,6 +17,7 @@ state = { path = "../crates/state" }
 protocol = { path = "../crates/protocol" }
 
 [dev-dependencies]
+multibase = "0.9"
 serde_json = "1"
 futures = "0.3"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "io-util", "sync", "time", "signal"] }

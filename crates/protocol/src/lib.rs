@@ -351,6 +351,38 @@ impl OpsOp {
 pub struct OpsRequest {
     pub op: OpsOp,
 }
+
+pub const MCP_ENVELOPE_DOMAIN: &[u8] = b"jlucraft/mcp/envelope/1\0";
+
+/// Field order is the canonical JSON order used by MCP envelope signatures.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct McpAudience {
+    pub gateway: String,
+    pub peer: String,
+    pub service: String,
+    pub tool: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct McpClaims {
+    pub signer: String,
+    pub public_key: String,
+    pub aud: McpAudience,
+    pub iat_ms: u64,
+    pub exp_ms: u64,
+    pub nonce: String,
+    pub digest: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct McpEnvelope {
+    pub claims: McpClaims,
+    pub signature: String,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OpsInstanceState {

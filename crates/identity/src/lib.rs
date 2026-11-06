@@ -5,4 +5,5 @@ pub use identity::Identity;
 pub use libp2p_identity::{Keypair, PeerId, PublicKey};
 pub use protocol::{Error, Result};
 
+pub mod mcp_envelope;
 pub mod trust;

@@ -6,6 +6,21 @@ A library-only Cargo workspace for JLUCraft identity, protocol, governance, netw
 
 The protocol schema is defined in `crates/protocol/src/lib.rs`. Libraries live in `crates/`; cross-library acceptance inputs live in `tests/`. `events` provides office records and `client` provides general native clients. Game composition lives in the service host. Keep this checkout adjacent to its consumers: `federated-server`, `union-manager`, and `FollyLauncher`.
 
+## MCP envelopes
+
+`protocol` defines `McpAudience`, `McpClaims`, and `McpEnvelope`. The opt-in
+`identity::mcp_envelope` module signs and verifies these claims without changing
+existing request handling. `Expected` supplies the audience, request, clock drift,
+and a shared `ReplayCache`; verification inserts the nonce only after every check
+passes. Keep one cache per acceptance boundary; its default capacity is 65,536.
+Clock drift must not exceed the fixed 30-second replay retention after expiry.
+
+Headers use unpadded base64url with a 4 KiB encoded limit. Public keys use
+protobuf Ed25519 keys in standard padded base64; signatures use the same base64
+alphabet. Request commitments recursively sort JSON keys, reject floating-point
+parameters and batches, and omit only `params._meta`. Missing params becomes null.
+The module provides helpers only; HTTP integration is left to consumers.
+
 ## Validation
 
 Select one validation channel for a batch and reuse successful results for unchanged inputs. Standard commands:
