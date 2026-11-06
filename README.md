@@ -93,3 +93,56 @@ cargo test --locked
 Run `python3 scripts/check-contracts.py` to verify all six cross-language mirrors against the protocol authority; use `python3 scripts/check-contracts.py --self-test` to test the checker in isolation.
 
 Read [AGENTS.md](AGENTS.md) before making changes.
+
+## 作为库使用
+
+`federation` assembles a node, durable identity history, a trust view, a governance
+journal, and the enabled identity, governance, and event services. It defaults to
+`state::EmptyDomain`. Applications supply configuration and implement `state::Domain`
+for business transitions; no game crate is required.
+
+```rust,no_run
+use federation::{Config, Federation, Identity, Result, Storage};
+use protocol::{Namespace, TrustGenesis};
+
+async fn run(identity: Identity, genesis: TrustGenesis, storage: Storage) -> Result<()> {
+    let mut config: Config = Config::new(identity, genesis, storage)?;
+    config.namespace = Namespace::new("acme", 1)?;
+    let federation = Federation::start(config).await?;
+    // Use federation.node(), trust_view(), and journal() in business hooks.
+    tokio::signal::ctrl_c().await?;
+    federation.shutdown().await?;
+    federation.join().await
+}
+```
+
+Use a persistent identity and a reviewed `TrustGenesis`. `Storage`
+requires distinct `trust` and `journal` file paths with existing parent directories.
+Missing constructor arguments fail to compile; invalid genesis, empty paths, and
+invalid bindings return descriptive errors before starting the node.
+
+`Config::new` enables all three services and creates a governance binding pinned
+to the supplied identity genesis, addressed to the local peer, scoped to service
+`governance` and the first founder's club. Adjust `config.binding` for another
+club or service and `config.domain` for initial business state. Register the
+service and grant its `read`, `write`, or `admin` permissions through signed
+identity records before submitting governance commands. Assembly grants no
+permissions automatically. Each instance owns a local journal; this API does not
+configure replicated consensus.
+
+Set `config.network.bootstrap` to known peer addresses, then use
+`federation.synchronize(peer).await?` to pull and verify their signed identity
+history. Synchronization is explicit; nodes must share the identity genesis and
+protocol namespace. A failed synchronization makes the local trust view stale.
+The local writer stays current until a synchronization failure or shutdown.
+Reopen durable history with the same namespace, binding, and initial domain state.
+
+`config.namespace` and `config.session_policy` override the corresponding network
+fields. The session extension defaults to `None`. `config.access` defaults to
+`AccessPolicy::Deny` and applies to business services registered through
+`publish_service`; `take_incoming` yields their admitted sessions for application
+hooks. Raw authority protocols use their existing signature and permission checks.
+`Services` independently controls identity, governance, and event serving.
+`shutdown` signals cancellation; `join` drains all service tasks and stops the node,
+returning the first task error. Enabled protocols are registered before `start`
+returns. Dropping the instance cancels its tasks.

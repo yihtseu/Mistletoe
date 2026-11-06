@@ -15,6 +15,7 @@ allowed = {
     # Durable revocation views intentionally come from journal, not a caller-created watch.
     "node": {"protocol", "identity", "journal"},
     "authority": {"protocol", "identity", "state", "journal", "node"},
+    "federation": {"protocol", "identity", "state", "journal", "node", "authority", "events"},
     "events": {"state", "protocol", "node"},
     "flows": {"state", "protocol"},
     "llm-gateway": {"protocol"},
@@ -29,6 +30,7 @@ for name, permitted in allowed.items():
         for dependency, value in manifest.get(section, {}).items():
             if isinstance(value, dict) and "path" in value:
                 path = (root / "crates" / name / value["path"]).resolve()
+                assert name == "federation" or path != root / "crates" / "federation", (name, "lower layer depends on federation")
                 assert path.is_relative_to(root), (name, dependency, "dependency outside platform")
     if name in {"events", "client"}:
         assert set(manifest.get("features", {})) <= {"documents"}, (name, "unsupported feature")
@@ -46,5 +48,7 @@ for package in metadata["packages"]:
     for dependency in package["dependencies"]:
         if dependency.get("path"):
             assert Path(dependency["path"]).resolve().is_relative_to(root), (package["name"], "dependency outside platform")
+            if package["name"] in allowed and package["name"] != "federation":
+                assert Path(dependency["path"]).resolve() != root / "crates" / "federation", (package["name"], "lower layer depends on federation")
     assert all("bin" not in target["kind"] for target in package["targets"]), (package["name"], "executable in library workspace")
 print("library workspace has no executable targets")
