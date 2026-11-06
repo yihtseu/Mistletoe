@@ -1,9 +1,12 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
-//! Signed-envelope authentication and relay forwarding without an HTTP framework.
+//! Signed-envelope verification without a service catalog or network transport.
+#[cfg(feature = "forwarding")]
+pub mod forwarding;
 use std::sync::Arc;
 
-use identity::mcp_envelope::{self as envelope, Expected, ReplayCache};
-use protocol::{McpEnvelope, Namespace, OpsDelegation, OpsRequest, OpsResponse};
+use identity::mcp_envelope::{self as envelope, Expected};
+pub use identity::mcp_envelope::{ReplayCache, decode_header, encode_header};
+use protocol::{McpEnvelope, Namespace};
 use serde_json::Value;
 
 pub const LOCAL_METHODS: [&str; 4] = [
@@ -58,85 +61,48 @@ impl From<envelope::Error> for Error {
 }
 
 #[derive(Clone, Debug)]
-pub struct Principal {
+pub struct Principal<T = ()> {
     pub peer: String,
-    pub operations: Vec<String>,
+    pub audience: Arc<dyn Audience<T>>,
 }
 
 #[derive(Clone, Debug)]
-pub struct Config {
+pub struct Config<T = ()> {
     pub namespace: Namespace,
     pub relay_peer: String,
-    pub principals: Vec<Principal>,
+    pub principals: Vec<Principal<T>>,
     pub max_envelope_bytes: usize,
     pub max_body_bytes: usize,
     pub replay_capacity: usize,
+    /// Host-selected clock tolerance, bounded by identity replay retention.
+    pub allowed_drift_ms: u64,
 }
 
+/// Trusted audience and an opaque host-selected route captured during verification.
 #[derive(Clone, Debug)]
-pub struct OperationsTarget {
-    /// Must occur in the authenticated principal's operations allowlist.
-    pub name: String,
+pub struct AudienceTarget<T = ()> {
     pub peer: String,
-    pub address: String,
     pub service: String,
+    pub route: T,
+}
+
+/// Trusted host policy. Targets must never come from caller-supplied metadata.
+pub trait Audience<T = ()>: Send + Sync + std::fmt::Debug {
+    fn expected(&self, tool: &str) -> Option<AudienceTarget<T>>;
 }
 
 #[derive(Clone, Debug)]
-pub struct JournalTarget {
-    pub peer: String,
-    pub address: String,
-    pub genesis_hash: String,
-}
-
-#[derive(Clone, Debug)]
-pub enum AudienceTarget {
-    Denied,
-    Local,
-    Operations(OperationsTarget),
-    Journal(JournalTarget),
-}
-
-/// Trusted host policy. Implementations must never derive targets from request metadata.
-pub trait Audience: Send + Sync {
-    fn expected(&self, tool: &str) -> AudienceTarget;
-}
-
-/// Local tools address the relay's `gateway`; governance tools address the journal.
-/// Hosts supply their catalog once and can wrap this policy to add other services.
-#[derive(Clone, Debug, Default)]
-pub struct DefaultAudience {
-    pub local_tools: Vec<String>,
-    pub governance_tools: Vec<String>,
-    pub journal: Option<JournalTarget>,
-}
-
-impl Audience for DefaultAudience {
-    fn expected(&self, tool: &str) -> AudienceTarget {
-        if LOCAL_METHODS.contains(&tool) || self.local_tools.iter().any(|name| name == tool) {
-            AudienceTarget::Local
-        } else if self.governance_tools.iter().any(|name| name == tool) {
-            self.journal
-                .clone()
-                .map_or(AudienceTarget::Denied, AudienceTarget::Journal)
-        } else {
-            AudienceTarget::Denied
-        }
-    }
-}
-
-#[derive(Clone, Debug)]
-pub struct Verified {
+pub struct Verified<T = ()> {
     /// Index into the gateway configuration's principals.
     pub principal: usize,
     pub envelope: McpEnvelope,
     pub digest: String,
     pub tool: String,
     arguments: Option<Value>,
-    target: AudienceTarget,
+    target: AudienceTarget<T>,
 }
 
-impl Verified {
+impl<T> Verified<T> {
     /// Check the actual dispatched call, retaining omitted versus explicit arguments.
     pub fn signed_arguments(&self, tool: &str, arguments: Option<Value>) -> Result<Option<Value>> {
         let digest =
@@ -147,187 +113,52 @@ impl Verified {
         Ok(arguments)
     }
 
-    fn ops_request(&self, mut request: OpsRequest) -> Result<OpsRequest> {
-        let op = client::ops::tool_request(
-            &self.tool,
-            self.arguments
-                .clone()
-                .unwrap_or_else(|| serde_json::json!({})),
-        )?;
-        if op != request.op {
-            return Err(Error::Forbidden);
-        }
-        request.delegation = Some(self.ops_delegation(&self.tool, self.arguments.clone())?);
-        Ok(request)
+    /// Original signed arguments, including the distinction between omission and null.
+    pub fn arguments(&self) -> Option<&Value> {
+        self.arguments.as_ref()
     }
 
-    fn journal_exchange(
-        &self,
-        request: client::journal::Request,
-    ) -> Result<client::journal::Exchange> {
-        let AudienceTarget::Journal(target) = &self.target else {
-            return Err(Error::Forbidden);
-        };
-        let (tool, arguments) = client::journal::mcp::request_tool(&request)?;
-        self.signed_arguments(tool, Some(arguments))?;
-        Ok(client::journal::Exchange {
-            genesis_hash: target.genesis_hash.clone(),
-            delegation: Some(self.envelope.clone()),
-            request,
-        })
-    }
-
-    /// Build delegation only from the verified request, without transport metadata.
-    pub fn ops_delegation(&self, tool: &str, arguments: Option<Value>) -> Result<OpsDelegation> {
-        Ok(OpsDelegation {
-            envelope: self.envelope.clone(),
-            tool: tool.into(),
-            arguments: self.signed_arguments(tool, arguments)?,
-        })
+    pub fn target(&self) -> &AudienceTarget<T> {
+        &self.target
     }
 }
 
-pub struct Gateway {
-    verifier: Arc<Verifier>,
-    node: Arc<node::Node>,
-}
-
-/// Transport-independent verifier, also usable before a relay is started.
-pub struct Verifier {
-    config: Config,
-    audiences: Vec<Arc<dyn Audience>>,
+/// Verifier usable without a relay node. Each principal owns its trusted policy.
+pub struct Verifier<T = ()> {
+    config: Config<T>,
     replay: ReplayCache,
 }
 
-impl Gateway {
-    /// Each principal has a trusted resolver at the same index as its configuration.
-    pub fn new(
-        config: Config,
-        node: Arc<node::Node>,
-        audiences: Vec<Arc<dyn Audience>>,
-    ) -> Result<Self> {
-        if config.relay_peer != node.peer_id().to_string() || &config.namespace != node.namespace()
-        {
-            return Err(Error::BadRequest);
-        }
-        Ok(Self {
-            verifier: Arc::new(Verifier::new(config, audiences)?),
-            node,
-        })
-    }
-
-    pub fn verifier(&self) -> &Arc<Verifier> {
-        &self.verifier
-    }
-    pub fn config(&self) -> &Config {
-        self.verifier.config()
-    }
-    pub fn node(&self) -> &node::Node {
-        &self.node
-    }
-    pub fn verify<'a>(
-        &self,
-        headers: impl IntoIterator<Item = (&'a str, &'a [u8])>,
-        body: &[u8],
-    ) -> Result<Verified> {
-        self.verifier.verify(headers, body)
-    }
-
-    pub async fn forward_ops(
-        &self,
-        verified: &Verified,
-        request: OpsRequest,
-    ) -> Result<OpsResponse> {
-        let AudienceTarget::Operations(target) = &verified.target else {
-            return Err(Error::Forbidden);
-        };
-        let request = verified.ops_request(request)?;
-        let (address, peer) = client::endpoint(&target.address, &target.peer)?;
-        let service = target
-            .service
-            .parse::<node::ServiceId>()
-            .map_err(|_| Error::BadRequest)?;
-        self.node.dial(address).await.map_err(Error::Dial)?;
-        Ok(client::ops::execute(&self.node, peer, service, &request).await?)
-    }
-    /// Forward the exact signed journal operation and verify the pinned authority response.
-    pub async fn forward_journal<D: client::journal::Domain>(
-        &self,
-        verified: &Verified,
-        request: client::journal::Request,
-    ) -> Result<client::journal::Response<D>> {
-        let exchange = verified.journal_exchange(request)?;
-        self.send_journal(verified, exchange.request, exchange.delegation)
-            .await
-    }
-
-    /// Read the anchor needed to prepare identity history for a verified journal call.
-    /// This uses the relay's own read permission and does not reuse the caller nonce.
-    pub async fn journal_snapshot<D: client::journal::Domain>(
-        &self,
-        verified: &Verified,
-    ) -> Result<client::journal::Response<D>> {
-        self.send_journal(verified, client::journal::Request::Snapshot, None)
-            .await
-    }
-
-    async fn send_journal<D: client::journal::Domain>(
-        &self,
-        verified: &Verified,
-        request: client::journal::Request,
-        delegation: Option<McpEnvelope>,
-    ) -> Result<client::journal::Response<D>> {
-        let AudienceTarget::Journal(target) = &verified.target else {
-            return Err(Error::Forbidden);
-        };
-        let (address, peer) = client::endpoint(&target.address, &target.peer)?;
-        self.node.dial(address).await?;
-        Ok(client::journal::request_delegated::<D>(
-            &self.node,
-            peer,
-            &target.genesis_hash,
-            request,
-            delegation,
-            &self.config().namespace.governance_protocol(),
-        )
-        .await?)
-    }
-}
-
-impl Verifier {
-    pub fn new(config: Config, audiences: Vec<Arc<dyn Audience>>) -> Result<Self> {
+impl<T> Verifier<T> {
+    pub fn new(config: Config<T>) -> Result<Self> {
         config.namespace.validate()?;
-        if audiences.len() != config.principals.len()
-            || config.principals.is_empty()
+        if config.principals.is_empty()
             || config.max_envelope_bytes == 0
             || config.max_envelope_bytes > envelope::MAX_HEADER_BYTES
             || config.max_body_bytes == 0
+            || config.allowed_drift_ms > envelope::REPLAY_RETENTION_MS
         {
             return Err(Error::BadRequest);
         }
         config
             .relay_peer
-            .parse::<node::PeerId>()
+            .parse::<identity::PeerId>()
             .map_err(|_| Error::BadRequest)?;
         let mut peers = std::collections::HashSet::new();
         for principal in &config.principals {
             let peer = principal
                 .peer
-                .parse::<node::PeerId>()
+                .parse::<identity::PeerId>()
                 .map_err(|_| Error::BadRequest)?;
             if peer.to_string() == config.relay_peer || !peers.insert(peer) {
                 return Err(Error::BadRequest);
             }
         }
         let replay = ReplayCache::new(config.replay_capacity);
-        Ok(Self {
-            config,
-            audiences,
-            replay,
-        })
+        Ok(Self { config, replay })
     }
 
-    pub fn config(&self) -> &Config {
+    pub fn config(&self) -> &Config<T> {
         &self.config
     }
 
@@ -352,12 +183,12 @@ impl Verifier {
         &self,
         headers: impl IntoIterator<Item = (&'a str, &'a [u8])>,
         body: &[u8],
-    ) -> Result<Verified> {
+    ) -> Result<Verified<T>> {
         self.verify_envelope(self.envelope(headers)?, body)
     }
 
     /// Allows streaming transports to reject the header before buffering a bounded body.
-    pub fn verify_envelope(&self, signed: McpEnvelope, body: &[u8]) -> Result<Verified> {
+    pub fn verify_envelope(&self, signed: McpEnvelope, body: &[u8]) -> Result<Verified<T>> {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_err(|_| Error::Unavailable)?
@@ -370,7 +201,7 @@ impl Verifier {
     }
 
     /// The timestamp must come from the host clock, never from the caller.
-    pub fn verify_at(&self, signed: McpEnvelope, body: &[u8], now: u64) -> Result<Verified> {
+    pub fn verify_at(&self, signed: McpEnvelope, body: &[u8], now: u64) -> Result<Verified<T>> {
         if body.len() > self.config.max_body_bytes {
             return Err(Error::TooLarge);
         }
@@ -398,34 +229,20 @@ impl Verifier {
         {
             return Err(Error::Forbidden);
         }
-        let target = self.audiences[principal].expected(tool);
-        let (peer, service) = match &target {
-            AudienceTarget::Denied => return Err(Error::Forbidden),
-            AudienceTarget::Local => (self.config.relay_peer.clone(), "gateway".into()),
-            AudienceTarget::Operations(target) => {
-                if !self.config.principals[principal]
-                    .operations
-                    .contains(&target.name)
-                {
-                    return Err(Error::Forbidden);
-                }
-                (target.peer.clone(), target.service.clone())
-            }
-            AudienceTarget::Journal(target) => (
-                target.peer.clone(),
-                self.config.namespace.governance_protocol(),
-            ),
-        };
+        let target = self.config.principals[principal]
+            .audience
+            .expected(tool)
+            .ok_or(Error::Forbidden)?;
         let commitment = request_commitment(&request).map_err(|_| Error::BadRequest)?;
         let verified = envelope::verify_with_namespace(
             &signed,
             now,
             &Expected {
                 gateway: &self.config.relay_peer,
-                peer: &peer,
-                service: &service,
+                peer: &target.peer,
+                service: &target.service,
                 tool,
-                allowed_drift_ms: envelope::REPLAY_RETENTION_MS,
+                allowed_drift_ms: self.config.allowed_drift_ms,
                 request: &commitment,
                 replay_cache: &self.replay,
             },

@@ -10,11 +10,15 @@ rust-version.workspace = true
 [lib]
 name = "mcp"
 
+[features]
+default = []
+forwarding = ["dep:node", "dep:client"]
+
 [dependencies]
 protocol = { package = "federation-protocol", version = "0.2.0", path = "../protocol" }
 identity = { package = "federation-identity", version = "0.2.0", path = "../identity" }
-node = { package = "federation-node", version = "0.2.0", path = "../node" }
-client = { package = "federation-client", version = "0.2.0", path = "../client" }
+node = { package = "federation-node", version = "0.2.0", path = "../node", optional = true }
+client = { package = "federation-client", version = "0.2.0", path = "../client", optional = true }
 serde_json = "1"
 thiserror = "2"
 

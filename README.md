@@ -295,22 +295,32 @@ unit; `join().await` drains tasks, stops Raft and the node, and returns task err
 
 ## MCP envelope gateway
 
-`federation-mcp` exposes the `mcp` library for signed-envelope authentication and
-relay forwarding. It depends directly on `protocol`, `identity`, `node`, and
-`client`, and has no HTTP framework dependency. The host owns its tool catalog,
-transport, endpoint configuration, and response presentation.
+`federation-mcp` exposes two layers without an HTTP framework dependency.
+The default feature set is empty. Its verification layer depends on `protocol`,
+`identity`, `serde_json`, and `thiserror`; its only platform dependencies are
+`protocol` and `identity`. It does not pull in `node`, `client`, `authority`,
+`events`, or `state`. Enable `forwarding` to add the optional `node` and `client`
+dependencies and the `mcp::forwarding` adapter.
 
-Create a `mcp::Config` with the namespace, relay peer, registered `Principal`
-peers and operations allowlists, envelope and body limits, and replay capacity.
-Pass it with an `Arc<node::Node>` and one `Arc<dyn mcp::Audience>` per principal to
-`mcp::Gateway::new`. `DefaultAudience` maps configured local tools to the relay's
-`gateway` service and configured governance tools to a pinned `JournalTarget`
-using the namespace's journal protocol. Wrap it with an `Audience` implementation
-to select operations targets or supply another host policy. Unknown tools should
-return `AudienceTarget::Denied`.
+Create a `mcp::Config<T>` with the namespace, relay peer, principals, envelope
+and body limits, replay capacity, and host-selected `allowed_drift_ms`. The clock
+tolerance cannot exceed identity's replay retention. Each `Principal<T>` holds
+its own `Arc<dyn Audience<T>>`; there is no separate audience list.
+`Audience::expected` returns `None` to deny a tool, or an `AudienceTarget<T>` with
+the expected peer, service, and an opaque host-selected route captured by the
+verifier. The default route type is `()`, so verification needs no service types.
+The host defines local service names, tool permissions, and endpoint allowlists.
+`mcp::Verifier::new(config)` works without a relay node. Header codecs and
+`ReplayCache` are reexported from `identity::mcp_envelope`.
+
+For forwarding, use `Config<mcp::forwarding::Route>` and supply an
+`Arc<dyn mcp::forwarding::ToolMapping>`. The mapping converts a signed tool call
+into an operations request and a journal request back into its signed call.
+The adapter contains no tool catalog or tool-name mapping. The host owns the
+transport, endpoint configuration, mapping policy, and response presentation.
 
 ```rust,ignore
-let gateway = mcp::Gateway::new(config, relay_node, audiences)?;
+let gateway = mcp::forwarding::Gateway::new(config, relay_node, host_mapping)?;
 let verified = gateway.verify(
     headers.iter().map(|(name, value)| (name.as_str(), value.as_bytes())),
     &body,

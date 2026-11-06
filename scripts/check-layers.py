@@ -28,6 +28,13 @@ for name, permitted in allowed.items():
     local = {key for key, value in dependencies.items() if isinstance(value, dict) and "path" in value}
     if name == "mcp":
         assert local == permitted, (name, "required dependency set", local)
+        required = {key for key, value in dependencies.items()
+                    if not isinstance(value, dict) or not value.get("optional", False)}
+        assert required == {"protocol", "identity", "serde_json", "thiserror"}, (name, "verification dependency set", required)
+        assert manifest.get("features") == {
+            "default": [], "forwarding": ["dep:node", "dep:client"]
+        }, (name, "forwarding must be opt-in")
+        assert not manifest.get("dev-dependencies") and not manifest.get("build-dependencies"), (name, "unisolated test/build dependencies")
     assert local <= permitted, (name, "forbidden dependency", local - permitted)
     for section in ("dependencies", "dev-dependencies", "build-dependencies"):
         for dependency, value in manifest.get(section, {}).items():
@@ -60,3 +67,12 @@ for package in metadata["packages"]:
                 assert Path(dependency["path"]).resolve() != root / "crates" / "federation", (package["name"], "lower layer depends on federation")
     assert all("bin" not in target["kind"] for target in package["targets"]), (package["name"], "executable in library workspace")
 print("library workspace has no executable targets")
+
+# Resolve this package alone so workspace feature unification cannot hide a leak.
+mcp_tree = subprocess.check_output(
+    ["cargo", "tree", "--locked", "-p", "federation-mcp", "--no-default-features",
+     "--edges", "normal", "--prefix", "none", "--format", "{p}"], cwd=root, text=True)
+mcp_local = {line.split()[0] for line in mcp_tree.splitlines()
+             if line.startswith("federation-")}
+assert mcp_local == {"federation-mcp", "federation-protocol", "federation-identity"}, ("MCP verification dependency closure", mcp_local)
+print("MCP verification dependency closure verified")

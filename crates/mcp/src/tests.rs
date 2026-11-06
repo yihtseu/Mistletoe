@@ -1,43 +1,74 @@
 use super::*;
 use identity::Identity;
-use protocol::{McpAudience, McpClaims, OpsOp};
+use protocol::{McpAudience, McpClaims};
 use serde_json::json;
 
 const MAX_BODY_BYTES: usize = 8 * 1024;
-struct Fixture {
-    verifier: Verifier,
+#[derive(Debug)]
+struct TestAudience<T> {
+    target: AudienceTarget<T>,
+    tools: Vec<String>,
+}
+impl<T: Clone + std::fmt::Debug + Send + Sync> Audience<T> for TestAudience<T> {
+    fn expected(&self, tool: &str) -> Option<AudienceTarget<T>> {
+        self.tools
+            .iter()
+            .any(|name| name == tool)
+            .then(|| self.target.clone())
+    }
+}
+struct Fixture<T = ()> {
+    verifier: Verifier<T>,
     signer: Identity,
     now: u64,
 }
 impl Fixture {
     fn new(capacity: usize) -> Self {
+        Self::with_audience(
+            capacity,
+            Arc::new(TestAudience {
+                target: AudienceTarget {
+                    peer: Identity::generate().peer_id().to_string(),
+                    service: "host-defined-service".into(),
+                    route: (),
+                },
+                tools: [
+                    "initialize",
+                    "tools/list",
+                    "ping",
+                    "notifications/initialized",
+                    "inspect",
+                    "snapshot",
+                    "submit",
+                ]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+            }),
+        )
+    }
+}
+impl<T> Fixture<T> {
+    fn with_audience(capacity: usize, audience: Arc<dyn Audience<T>>) -> Self {
         let signer = Identity::generate();
         let config = Config {
             namespace: Namespace::jlucraft(),
             relay_peer: Identity::generate().peer_id().to_string(),
             principals: vec![Principal {
                 peer: signer.peer_id().to_string(),
-                operations: vec!["ops".into()],
+                audience,
             }],
             max_envelope_bytes: envelope::MAX_HEADER_BYTES,
             max_body_bytes: MAX_BODY_BYTES,
             replay_capacity: capacity,
-        };
-        let policy = DefaultAudience {
-            local_tools: vec!["initialize".into(), "identity_public".into()],
-            governance_tools: vec!["application_snapshot".into(), "application_submit".into()],
-            journal: Some(JournalTarget {
-                peer: Identity::generate().peer_id().to_string(),
-                address: "/ip4/127.0.0.1/udp/40000/quic-v1".into(),
-                genesis_hash: "a".repeat(64),
-            }),
+            allowed_drift_ms: identity::mcp_envelope::REPLAY_RETENTION_MS,
         };
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_millis() as u64;
         Self {
-            verifier: Verifier::new(config, vec![Arc::new(policy)]).unwrap(),
+            verifier: Verifier::new(config).unwrap(),
             signer,
             now,
         }
@@ -56,15 +87,16 @@ impl Fixture {
         } else {
             method
         };
-        let (peer, service) = match self.verifier.audiences[0].expected(tool) {
-            AudienceTarget::Local => (self.verifier.config.relay_peer.clone(), "gateway".into()),
-            AudienceTarget::Journal(target) => (
-                target.peer,
-                self.verifier.config.namespace.governance_protocol(),
-            ),
-            AudienceTarget::Operations(target) => (target.peer, target.service),
-            AudienceTarget::Denied => panic!("test requested an unconfigured tool"),
-        };
+        let target = self
+            .verifier
+            .config
+            .principals
+            .iter()
+            .find(|principal| principal.peer == self.signer.peer_id().to_string())
+            .unwrap()
+            .audience
+            .expected(tool)
+            .unwrap();
         let public_key = protocol::base64_pad::serialize(
             &self.signer.public_key().encode_protobuf(),
             serde_json::value::Serializer,
@@ -76,13 +108,13 @@ impl Fixture {
                 public_key: public_key.as_str().unwrap().into(),
                 aud: McpAudience {
                     gateway: self.verifier.config.relay_peer.clone(),
-                    peer,
-                    service,
+                    peer: target.peer,
+                    service: target.service,
                     tool: tool.into(),
                 },
                 iat_ms: self.now,
                 exp_ms: self.now + envelope::MAX_LIFETIME_MS,
-                nonce: node::ServiceId::new().to_string(),
+                nonce: Identity::generate().peer_id().to_string(),
                 digest: envelope::request_digest(&request_commitment(body).unwrap()).unwrap(),
             },
             &self.signer,
@@ -90,7 +122,7 @@ impl Fixture {
         )
         .unwrap()
     }
-    fn verify(&self, signed: McpEnvelope, body: &Value) -> Result<Verified> {
+    fn verify(&self, signed: McpEnvelope, body: &Value) -> Result<Verified<T>> {
         self.verifier
             .verify_at(signed, &serde_json::to_vec(body).unwrap(), self.now)
     }
@@ -107,7 +139,7 @@ fn missing_and_malformed_headers_keep_bad_request_status() {
             400
         );
     }
-    let body = Fixture::body("identity_public", Some(json!({})));
+    let body = Fixture::<()>::body("inspect", Some(json!({})));
     let header = envelope::encode_header(&f.sign(&body)).unwrap();
     let verified = f
         .verifier
@@ -117,12 +149,12 @@ fn missing_and_malformed_headers_keep_bad_request_status() {
         )
         .unwrap();
     assert_eq!(verified.principal, 0);
-    assert_eq!(verified.tool, "identity_public");
+    assert_eq!(verified.tool, "inspect");
 }
 #[test]
 fn invalid_signature_is_unauthorized() {
     let f = Fixture::new(4);
-    let body = Fixture::body("identity_public", Some(json!({})));
+    let body = Fixture::<()>::body("inspect", Some(json!({})));
     let mut signed = f.sign(&body);
     signed.claims.nonce.push('x');
     assert!(matches!(
@@ -133,7 +165,7 @@ fn invalid_signature_is_unauthorized() {
 #[test]
 fn expired_envelope_is_unauthorized() {
     let f = Fixture::new(4);
-    let body = Fixture::body("identity_public", Some(json!({})));
+    let body = Fixture::<()>::body("inspect", Some(json!({})));
     let signed = f.sign(&body);
     let expired = signed.claims.exp_ms + envelope::REPLAY_RETENTION_MS + 1;
     assert_eq!(
@@ -147,7 +179,7 @@ fn expired_envelope_is_unauthorized() {
 #[test]
 fn replay_is_unauthorized_and_cache_full_is_unavailable() {
     let f = Fixture::new(1);
-    let body = Fixture::body("identity_public", Some(json!({})));
+    let body = Fixture::<()>::body("inspect", Some(json!({})));
     let signed = f.sign(&body);
     f.verify(signed.clone(), &body).unwrap();
     assert_eq!(
@@ -166,7 +198,7 @@ fn replay_is_unauthorized_and_cache_full_is_unavailable() {
 #[test]
 fn wrong_audience_is_forbidden_without_consuming_nonce() {
     let f = Fixture::new(4);
-    let body = Fixture::body("application_snapshot", Some(json!({})));
+    let body = Fixture::<()>::body("snapshot", Some(json!({})));
     let signed = f.sign(&body);
     for field in ["gateway", "peer", "service", "tool"] {
         let mut claims = signed.claims.clone();
@@ -190,78 +222,18 @@ fn wrong_audience_is_forbidden_without_consuming_nonce() {
     f.verify(signed, &body).unwrap();
 }
 #[test]
-fn default_audience_resolves_local_and_governance_tools() {
+fn principal_policy_owns_service_conventions() {
     let mut f = Fixture::new(4);
     f.verifier.config.namespace = Namespace::new("acme", 2).unwrap();
-    for (tool, service) in [
-        ("identity_public", "gateway"),
-        ("application_snapshot", "/acme/union/application/2"),
-    ] {
-        let body = Fixture::body(tool, Some(json!({})));
+    for tool in ["inspect", "snapshot"] {
+        let body = Fixture::<()>::body(tool, Some(json!({})));
         let signed = f.sign(&body);
-        assert_eq!(signed.claims.aud.service, service);
+        assert_eq!(signed.claims.aud.service, "host-defined-service");
         f.verify(signed, &body).unwrap();
     }
-    let mut body = Fixture::body("identity_public", Some(json!({})));
+    let mut body = Fixture::<()>::body("inspect", Some(json!({})));
     let signed = f.sign(&body);
     body["params"]["name"] = "unknown".into();
-    assert_eq!(f.verify(signed, &body).unwrap_err().status_code(), 403);
-}
-struct OpsAudience(OperationsTarget);
-impl Audience for OpsAudience {
-    fn expected(&self, tool: &str) -> AudienceTarget {
-        if tool == "ops_capabilities" {
-            AudienceTarget::Operations(self.0.clone())
-        } else {
-            AudienceTarget::Denied
-        }
-    }
-}
-#[test]
-fn custom_audience_and_ops_forwarding_preserve_signed_request_structure() {
-    let mut f = Fixture::new(4);
-    f.verifier.audiences[0] = Arc::new(OpsAudience(OperationsTarget {
-        name: "ops".into(),
-        peer: Identity::generate().peer_id().to_string(),
-        address: "/ip4/127.0.0.1/udp/40000/quic-v1".into(),
-        service: node::ServiceId::new().to_string(),
-    }));
-    let mut digests = Vec::new();
-    for arguments in [None, Some(json!({}))] {
-        let mut body = Fixture::body("ops_capabilities", arguments.clone());
-        body["params"]["_meta"] = json!({"progressToken":1});
-        let signed = f.sign(&body);
-        let verified = f.verify(signed.clone(), &body).unwrap();
-        digests.push(verified.digest.clone());
-        let request = verified
-            .ops_request(OpsRequest {
-                op: OpsOp::Capabilities {},
-                delegation: None,
-            })
-            .unwrap();
-        assert_eq!(request.op, OpsOp::Capabilities {});
-        let delegation = request.delegation.unwrap();
-        assert_eq!(delegation.envelope, signed);
-        assert_eq!(delegation.tool, "ops_capabilities");
-        assert_eq!(delegation.arguments, arguments);
-        assert!(
-            verified
-                .ops_request(OpsRequest {
-                    op: OpsOp::ListInstances {},
-                    delegation: None
-                })
-                .is_err()
-        );
-        assert!(
-            verified
-                .ops_delegation("ops_status", Some(json!({})))
-                .is_err()
-        );
-    }
-    assert_ne!(digests[0], digests[1]);
-    let body = Fixture::body("ops_capabilities", Some(json!({})));
-    let signed = f.sign(&body);
-    f.verifier.config.principals[0].operations.clear();
     assert_eq!(f.verify(signed, &body).unwrap_err().status_code(), 403);
 }
 #[test]
@@ -275,7 +247,7 @@ fn configured_header_and_body_limits_return_payload_too_large() {
             .status_code(),
         413
     );
-    let body = Fixture::body("identity_public", Some(json!({})));
+    let body = Fixture::<()>::body("inspect", Some(json!({})));
     assert_eq!(
         f.verifier
             .verify_at(f.sign(&body), &vec![b' '; MAX_BODY_BYTES + 1], f.now)
@@ -292,60 +264,76 @@ fn commitment_preserves_nested_metadata_and_argument_presence() {
         request_commitment(&body).unwrap(),
         envelope::canonical_request("initialize", Some(&json!({"capabilities":{}})))
     );
-    let mut body = Fixture::body("identity_public", Some(json!({"_meta":{"signed":true}})));
+    let mut body = Fixture::<()>::body("inspect", Some(json!({"_meta":{"signed":true}})));
     body["params"]["_meta"] = json!({"progressToken":1});
     assert_eq!(
         request_commitment(&body).unwrap(),
-        envelope::canonical_request("identity_public", Some(&json!({"_meta":{"signed":true}})))
+        envelope::canonical_request("inspect", Some(&json!({"_meta":{"signed":true}})))
     );
-}
-
-#[test]
-fn journal_forwarding_preserves_pin_envelope_command_and_history() {
-    use client::journal::{Request, SignedCommand, TrustHistory};
-    let f = Fixture::new(4);
-    let snapshot = Fixture::body("application_snapshot", Some(json!({})));
-    let signed = f.sign(&snapshot);
-    let verified = f.verify(signed.clone(), &snapshot).unwrap();
-    let exchange = verified.journal_exchange(Request::Snapshot).unwrap();
-    assert_eq!(exchange.genesis_hash, "a".repeat(64));
-    assert_eq!(exchange.delegation.unwrap(), signed);
-    assert!(matches!(exchange.request, Request::Snapshot));
-    let history = TrustHistory {
-        genesis: protocol::TrustGenesis {
-            namespace: protocol::Namespace::jlucraft(),
-            founders: vec![],
-            quorum: 0,
-        },
-        records: vec![],
-    };
-    let request = Request::Execute {
-        command: SignedCommand {
-            payload: vec![1],
-            public_key: vec![2],
-            signature: vec![3],
-        },
-        history,
-    };
-    let (_, arguments) = client::journal::mcp::request_tool(&request).unwrap();
-    let body = Fixture::body("application_submit", Some(arguments));
-    let signed = f.sign(&body);
-    let verified = f.verify(signed.clone(), &body).unwrap();
-    assert!(verified.journal_exchange(Request::Snapshot).is_err());
-    let original = serde_json::to_value(&request).unwrap();
-    let exchange = verified.journal_exchange(request).unwrap();
-    assert_eq!(exchange.genesis_hash, "a".repeat(64));
-    assert_eq!(exchange.delegation.unwrap(), signed);
-    assert_eq!(serde_json::to_value(exchange.request).unwrap(), original);
 }
 
 #[test]
 fn rpc_methods_and_tool_names_remain_separate() {
     let f = Fixture::new(4);
-    let body = Fixture::body("initialize", Some(json!({})));
+    let body = Fixture::<()>::body("initialize", Some(json!({})));
     let signed = f.sign(&body);
     assert_eq!(f.verify(signed, &body).unwrap_err().status_code(), 403);
-    let body = json!({"method":"identity_public", "params":{}});
+    let body = json!({"method":"inspect", "params":{}});
     let signed = f.sign(&body);
     assert_eq!(f.verify(signed, &body).unwrap_err().status_code(), 403);
+}
+
+#[test]
+fn principal_policies_follow_peers_after_reordering() {
+    let mut first = Fixture::new(4);
+    let mut second = Fixture::with_audience(
+        4,
+        Arc::new(TestAudience {
+            target: AudienceTarget {
+                peer: Identity::generate().peer_id().to_string(),
+                service: "second-service".into(),
+                route: (),
+            },
+            tools: vec!["inspect".into()],
+        }),
+    );
+    first
+        .verifier
+        .config
+        .principals
+        .insert(0, second.verifier.config.principals[0].clone());
+    let body = Fixture::<()>::body("inspect", Some(json!({})));
+    let signed = first.sign(&body);
+    let verified = first.verify(signed, &body).unwrap();
+    assert_eq!(verified.principal, 1);
+    assert_eq!(verified.target().service, "host-defined-service");
+    second.verifier.config.relay_peer = first.verifier.config.relay_peer.clone();
+    let verified = first.verify(second.sign(&body), &body).unwrap();
+    assert_eq!(verified.principal, 0);
+    assert_eq!(verified.target().service, "second-service");
+}
+
+#[cfg(feature = "forwarding")]
+#[path = "forwarding_tests.rs"]
+mod forwarding_tests;
+
+#[test]
+fn host_clock_tolerance_is_explicit_and_bounded_by_replay_retention() {
+    let mut f = Fixture::new(4);
+    let body = Fixture::<()>::body("inspect", Some(json!({})));
+    let signed = f.sign(&body);
+    let now = signed.claims.exp_ms + 1;
+    f.verifier.config.allowed_drift_ms = 0;
+    assert!(matches!(
+        f.verifier
+            .verify_at(signed.clone(), &serde_json::to_vec(&body).unwrap(), now),
+        Err(Error::Unauthorized(envelope::Error::Time("expired")))
+    ));
+    f.verifier.config.allowed_drift_ms = 1;
+    f.verifier
+        .verify_at(signed, &serde_json::to_vec(&body).unwrap(), now)
+        .unwrap();
+    let mut config = f.verifier.config.clone();
+    config.allowed_drift_ms = envelope::REPLAY_RETENTION_MS + 1;
+    assert!(matches!(Verifier::new(config), Err(Error::BadRequest)));
 }
