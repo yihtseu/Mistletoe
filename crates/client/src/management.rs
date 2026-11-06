@@ -313,7 +313,7 @@ pub struct FounderInput {
     pub identity: PublicIdentity,
 }
 pub fn build_genesis(
-    federation: String,
+    namespace: protocol::Namespace,
     founders: Vec<FounderInput>,
     quorum: usize,
 ) -> Result<Value> {
@@ -329,7 +329,7 @@ pub fn build_genesis(
         })
         .collect::<Result<_>>()?;
     review_genesis(TrustGenesis {
-        federation,
+        namespace,
         founders,
         quorum,
     })
@@ -347,14 +347,9 @@ pub fn review_config(config: &Config) -> Result<Value> {
     )?;
     crate::endpoint(&config.address, &config.peer)?;
     // Never share another terminal's private filesystem/cache path.
-    let mut reviewed = json!({"genesis":config.genesis,"genesis_hash":config.genesis_hash,"address":config.address,"peer":config.peer});
-    if !config.namespace.is_default() {
-        reviewed["namespace"] = serde_json::to_value(&config.namespace).map_err(Error::protocol)?;
-    }
-    Ok(reviewed)
-}
-pub fn review_record(genesis: &TrustGenesis, pin: &str, record: &TrustRecord) -> Result<Value> {
-    review_record_with_namespace(genesis, pin, record, &protocol::Namespace::default())
+    Ok(
+        json!({"namespace":config.namespace,"genesis":config.genesis,"genesis_hash":config.genesis_hash,"address":config.address,"peer":config.peer}),
+    )
 }
 pub fn review_record_with_namespace(
     genesis: &TrustGenesis,
@@ -363,7 +358,10 @@ pub fn review_record_with_namespace(
     namespace: &protocol::Namespace,
 ) -> Result<Value> {
     TrustState::new_with_namespace(genesis, pin, namespace.clone())?;
-    if record.genesis != pin || record.federation != genesis.federation || record.sequence == 0 {
+    if record.genesis != pin
+        || record.federation != genesis.namespace.organization
+        || record.sequence == 0
+    {
         return Err(Error::Denied);
     }
     crate::protocol::validate_digest(&record.previous)?;
@@ -439,7 +437,7 @@ pub enum Request {
         fields: Map<String, Value>,
     },
     BuildGenesis {
-        federation: String,
+        namespace: protocol::Namespace,
         founders: Vec<FounderInput>,
         quorum: usize,
     },
@@ -474,17 +472,17 @@ pub fn execute(request: Request) -> Result<Value> {
             serde_json::to_value(build_action(&action, fields)?).map_err(Error::protocol)
         }
         Request::BuildGenesis {
-            federation,
+            namespace,
             founders,
             quorum,
-        } => build_genesis(federation, founders, quorum),
+        } => build_genesis(namespace, founders, quorum),
         Request::ReviewGenesis { genesis } => review_genesis(genesis),
         Request::ReviewConfiguration { config } => review_config(&config),
         Request::ReviewRecord {
             genesis,
             genesis_hash,
             record,
-        } => review_record(&genesis, &genesis_hash, &record),
+        } => review_record_with_namespace(&genesis, &genesis_hash, &record, &genesis.namespace),
         Request::BuildAnchor { id, digest } => build_anchor(id, digest),
         Request::BuildRoles { member, roles } => build_roles(member, roles),
         Request::BuildConsensus { members } => build_consensus(members),

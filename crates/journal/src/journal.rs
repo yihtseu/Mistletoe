@@ -66,9 +66,6 @@ pub struct Journal<D: Domain> {
 }
 
 impl<D: Domain> Journal<D> {
-    pub fn open(path: impl AsRef<Path>, genesis: State<D>) -> Result<Self> {
-        Self::open_with_namespace(path, genesis, protocol::Namespace::default())
-    }
     pub fn open_with_namespace(
         path: impl AsRef<Path>,
         genesis: State<D>,
@@ -319,14 +316,12 @@ pub struct TrustedCommand<D: Domain> {
     pub command: Command<D>,
 }
 impl SignedCommand {
-    pub fn sign<D: Domain>(identity: &Identity, command: TrustedCommand<D>) -> Result<Self> {
-        Self::sign_with_namespace(identity, command, &protocol::Namespace::default())
-    }
     pub fn sign_with_namespace<D: Domain>(
         identity: &Identity,
         command: TrustedCommand<D>,
         namespace: &protocol::Namespace,
     ) -> Result<Self> {
+        namespace.validate()?;
         let payload = serde_json::to_vec(&command).map_err(Error::protocol)?;
         let signature = identity
             .sign(&[namespace.governance_trusted_domain().as_slice(), &payload].concat())?;
@@ -336,13 +331,11 @@ impl SignedCommand {
             public_key: identity.public_key().encode_protobuf(),
         })
     }
-    pub fn verify<D: Domain>(&self) -> Result<(String, TrustedCommand<D>)> {
-        self.verify_with_namespace(&protocol::Namespace::default())
-    }
     pub fn verify_with_namespace<D: Domain>(
         &self,
         namespace: &protocol::Namespace,
     ) -> Result<(String, TrustedCommand<D>)> {
+        namespace.validate()?;
         if self.payload.len() > crate::protocol::MAX_FRAME {
             return Err(Error::Capacity);
         }

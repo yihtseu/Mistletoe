@@ -22,14 +22,7 @@ pub async fn execute<D: Domain>(
     let (address, peer) = crate::endpoint(&input.address, &input.peer)?;
     {
         let config = input.identity;
-        let node = Node::start(
-            identity.clone(),
-            NodeConfig {
-                namespace: config.namespace.clone(),
-                ..Default::default()
-            },
-        )
-        .await?;
+        let node = Node::start(identity.clone(), NodeConfig::new(config.namespace.clone())).await?;
         let result = async {
             let log = tokio::sync::Mutex::new(config.open()?);
             config.synchronize(&node, &log).await?;

@@ -85,7 +85,7 @@ impl<D: Domain> Config<D> {
         genesis: protocol::TrustGenesis,
         storage: Storage,
     ) -> Result<Self> {
-        let pin = validate_genesis(&genesis, &protocol::Namespace::default())?;
+        let pin = validate_genesis(&genesis, &genesis.namespace)?;
         let club = genesis
             .founders
             .first()
@@ -93,7 +93,7 @@ impl<D: Domain> Config<D> {
             .club
             .clone();
         let config = Self {
-            namespace: protocol::Namespace::default(),
+            namespace: genesis.namespace.clone(),
             binding: protocol::TrustBusinessBinding {
                 genesis: pin,
                 namespace: "governance".into(),
@@ -102,7 +102,7 @@ impl<D: Domain> Config<D> {
                 club,
             },
             identity,
-            network: node::NodeConfig::default(),
+            network: node::NodeConfig::new(genesis.namespace.clone()),
             genesis,
             storage,
             services: Services::default(),

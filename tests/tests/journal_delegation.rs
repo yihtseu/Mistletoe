@@ -67,11 +67,16 @@ impl Fixture {
         }
     }
     fn journal(&self, name: &str) -> Journal<EmptyDomain> {
-        Journal::open(self.dir.path().join(name), self.ids.genesis()).unwrap()
+        Journal::open_with_namespace(
+            self.dir.path().join(name),
+            self.ids.genesis(),
+            protocol::Namespace::jlucraft(),
+        )
+        .unwrap()
     }
     fn command(&self, journal: &Journal<EmptyDomain>, key: &Identity, name: &str) -> Request {
         Request::Execute {
-            command: SignedCommand::sign(
+            command: SignedCommand::sign_with_namespace(
                 key,
                 TrustedCommand {
                     genesis: journal.genesis_hash().into(),
@@ -86,6 +91,7 @@ impl Fixture {
                         },
                     },
                 },
+                &protocol::Namespace::jlucraft(),
             )
             .unwrap(),
             history: self
@@ -120,7 +126,9 @@ impl Fixture {
         Exchange {
             genesis_hash: journal.genesis_hash().into(),
             request,
-            delegation: Some(mcp::sign(claims, key).unwrap()),
+            delegation: Some(
+                mcp::sign_with_namespace(claims, key, &protocol::Namespace::jlucraft()).unwrap(),
+            ),
         }
     }
     fn run(
@@ -142,7 +150,10 @@ impl Fixture {
     }
     fn resign(&self, exchange: &mut Exchange) {
         let claims = exchange.delegation.as_ref().unwrap().claims.clone();
-        exchange.delegation = Some(mcp::sign(claims, &self.admin).unwrap());
+        exchange.delegation = Some(
+            mcp::sign_with_namespace(claims, &self.admin, &protocol::Namespace::jlucraft())
+                .unwrap(),
+        );
     }
 }
 fn copy(exchange: &Exchange) -> Exchange {
@@ -406,10 +417,17 @@ fn delegation_checks_genesis_before_relay_and_preserves_identity_checkpoint() {
     let Request::Execute { command, history } = f.command(&journal, &f.admin, "checkpoint") else {
         unreachable!()
     };
-    let (_, mut bound) = command.verify::<EmptyDomain>().unwrap();
+    let (_, mut bound) = command
+        .verify_with_namespace::<EmptyDomain>(&protocol::Namespace::jlucraft())
+        .unwrap();
     bound.identity.head = "0".repeat(64);
     let request = Request::Execute {
-        command: SignedCommand::sign(&f.admin, bound).unwrap(),
+        command: SignedCommand::sign_with_namespace(
+            &f.admin,
+            bound,
+            &protocol::Namespace::jlucraft(),
+        )
+        .unwrap(),
         history,
     };
     let exchange = f.exchange(&journal, request, &f.admin, "checkpoint");
@@ -478,8 +496,12 @@ async fn delegation_consensus_preflight_preserves_history_and_reports_head_confl
     use openraft::storage::RaftStateMachine;
     let f = Fixture::new(true);
     let journal = f.journal("business");
-    let mut store =
-        Store::open(&f.dir.path().join("raft"), f.ids.genesis::<EmptyDomain>()).unwrap();
+    let mut store = Store::open_with_namespace(
+        &f.dir.path().join("raft"),
+        f.ids.genesis::<EmptyDomain>(),
+        protocol::Namespace::jlucraft(),
+    )
+    .unwrap();
     let request = f.command(&journal, &f.admin, "report");
     let exchange = f.exchange(&journal, request, &f.admin, "consensus");
     let view = f.ids.log.view(Duration::from_secs(60)).unwrap();
@@ -522,7 +544,12 @@ async fn delegation_consensus_preflight_preserves_history_and_reports_head_confl
     assert_eq!(store.state().await.revision, 1);
     let expected = store.state().await;
     drop(store);
-    let reopened = Store::<EmptyDomain>::open(&f.dir.path().join("raft"), f.ids.genesis()).unwrap();
+    let reopened = Store::<EmptyDomain>::open_with_namespace(
+        &f.dir.path().join("raft"),
+        f.ids.genesis(),
+        protocol::Namespace::jlucraft(),
+    )
+    .unwrap();
     assert_eq!(reopened.state().await, expected);
 }
 
@@ -539,7 +566,7 @@ async fn delegation_consensus_execute_accepts_signer_and_rejects_replay_and_chan
             NodeConfig {
                 listen: vec!["/ip4/127.0.0.1/tcp/0".parse().unwrap()],
                 hole_punching: false,
-                ..NodeConfig::default()
+                ..NodeConfig::new(protocol::Namespace::jlucraft())
             },
         )
         .await
@@ -557,7 +584,12 @@ async fn delegation_consensus_execute_accepts_signer_and_rejects_replay_and_chan
         },
     )]);
     let genesis = Cluster::genesis(f.ids.genesis::<EmptyDomain>(), &peers).unwrap();
-    let journal = Journal::open(f.dir.path().join("business"), genesis.clone()).unwrap();
+    let journal = Journal::open_with_namespace(
+        f.dir.path().join("business"),
+        genesis.clone(),
+        protocol::Namespace::jlucraft(),
+    )
+    .unwrap();
     let view = f.ids.log.view(Duration::from_secs(60)).unwrap();
     let cluster = Cluster::start(
         1,
@@ -579,7 +611,7 @@ async fn delegation_consensus_execute_accepts_signer_and_rejects_replay_and_chan
     .unwrap();
     let now = authority::journal::now_ms().unwrap();
     let command = |id: &str| {
-        SignedCommand::sign(
+        SignedCommand::sign_with_namespace(
             &f.admin,
             TrustedCommand {
                 genesis: journal.genesis_hash().into(),
@@ -594,6 +626,7 @@ async fn delegation_consensus_execute_accepts_signer_and_rejects_replay_and_chan
                     },
                 },
             },
+            &protocol::Namespace::jlucraft(),
         )
         .unwrap()
     };
@@ -613,7 +646,7 @@ async fn delegation_consensus_execute_accepts_signer_and_rejects_replay_and_chan
             genesis_hash: journal.genesis_hash().into(),
             request,
             delegation: Some(
-                mcp::sign(
+                mcp::sign_with_namespace(
                     McpClaims {
                         signer: f.admin.peer_id().to_string(),
                         public_key: Base::Base64Pad.encode(f.admin.public_key().encode_protobuf()),
@@ -633,6 +666,7 @@ async fn delegation_consensus_execute_accepts_signer_and_rejects_replay_and_chan
                         .unwrap(),
                     },
                     &f.admin,
+                    &protocol::Namespace::jlucraft(),
                 )
                 .unwrap(),
             ),

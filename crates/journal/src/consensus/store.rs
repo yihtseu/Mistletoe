@@ -163,9 +163,6 @@ fn io(error: impl std::error::Error + 'static) -> StorageError<u64> {
     StorageIOError::write_state_machine(&error).into()
 }
 impl<D: Domain> Store<D> {
-    pub fn open(path: &Path, genesis: State<D>) -> crate::Result<Self> {
-        Self::open_with_namespace(path, genesis, protocol::Namespace::default())
-    }
     pub fn open_with_namespace(
         path: &Path,
         genesis: State<D>,

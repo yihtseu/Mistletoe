@@ -424,7 +424,7 @@ mod clock_network_tests {
             let dir = tempfile::tempdir()?;
             let admin = Identity::generate();
             let roots = crate::protocol::TrustGenesis {
-                federation: "clock-test".into(),
+                namespace: protocol::Namespace::jlucraft(),
                 quorum: 1,
                 founders: vec![crate::protocol::TrustFounder {
                     member: "chair".into(),
@@ -433,7 +433,12 @@ mod clock_network_tests {
                 }],
             };
             let pin = identity::trust::TrustState::genesis_digest(&roots)?;
-            let log = crate::trust::TrustLog::open(&dir.path().join("identity"), &roots, &pin)?;
+            let log = crate::trust::TrustLog::open_with_namespace(
+                &dir.path().join("identity"),
+                &roots,
+                &pin,
+                protocol::Namespace::jlucraft(),
+            )?;
             log.mark_current()?;
             let view = log.view(Duration::from_secs(60))?;
             let log = Arc::new(tokio::sync::Mutex::new(log));
@@ -448,7 +453,11 @@ mod clock_network_tests {
             let mut nodes = Vec::new();
             for _ in 0..3 {
                 nodes.push(Arc::new(
-                    Node::start(Identity::generate(), NodeConfig::default()).await?,
+                    Node::start(
+                        Identity::generate(),
+                        NodeConfig::new(protocol::Namespace::jlucraft()),
+                    )
+                    .await?,
                 ));
             }
             let peers: BTreeMap<_, _> = nodes

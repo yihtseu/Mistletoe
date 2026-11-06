@@ -55,21 +55,35 @@ file must be reconciled with the MIT package metadata before actual publication.
 
 ## Protocol namespaces
 
-`protocol::Namespace` contains an organization prefix and a numeric version.
-`Namespace::default()` preserves every existing wire name, KAD key prefix, and
-signing domain, including the trailing zero byte on signature domains. The
-existing protocol constants remain the default compatibility API.
+`protocol::Namespace` contains `organization`, `wire_version`, and
+`signing_version`. Organizations contain 1–64 lowercase ASCII letters, digits,
+or hyphens. Both versions must be positive. `Namespace::jlucraft()` in code
+selects the existing JLUCraft bytes; `Namespace` has no `Default` implementation.
+Wire versions select transport protocols and KAD keys. Signing versions select
+all three signature domains and default to 1 independently of the wire version.
+The existing protocol constants retain the original JLUCraft bytes.
 
-Set `NodeConfig.namespace` for transport and discovery. Caller-owned nodes supply
-this namespace to requests; default protocol constants are resolved by the node.
-Client trust configuration accepts an optional `namespace` object with
-`organization` and `version`; document fetch inputs accept the same object.
-Terminal node arguments accept `--organization` and `--protocol-version`.
+`TrustGenesis.namespace` is the federation identity and is included in its
+canonical JSON digest. There is no separate genesis federation string. Identity
+state derives its namespace from the pinned genesis; a supplied
+namespace must match its organization and signing version. Its runtime wire
+version may change while the original genesis and pin remain immutable. The
+legacy signed record field `federation` is derived from `namespace.organization`
+and checked during replay. Changing any genesis
+namespace field changes its pin; existing genesis pins must be reviewed again
+when migrating from the old structure.
+
+Construct nodes with `NodeConfig::new(namespace)`. Client trust configuration
+and document fetch inputs require an explicit namespace object. Configuration
+accepts `version` as an input alias for `wire_version`, so existing explicit
+`{"organization":"jlucraft","version":1}` values retain their meaning.
+Serialization always emits the split version fields. Exported trust configuration
+always includes its namespace. Terminal node arguments require `--organization`
+and `--protocol-version`.
 Use `open_with_namespace`, `sign_with_namespace`, and `verify_with_namespace` for
-identity logs, governance journals, and offline signatures. Default entry points
-retain their original bytes. Namespace context is excluded from persisted signed
-payloads and identity state serialization. Reopen history with its original
-namespace; changing the namespace does not migrate existing signatures.
+identity logs, governance journals, and offline signatures. Implicit namespace
+variants have been removed. Upgrading only the wire version preserves signature
+domains and signed payload bytes; it does not rewrite a pinned genesis.
 
 ## MCP envelopes
 
@@ -153,8 +167,9 @@ use federation::{Config, Federation, Identity, Result, Storage};
 use protocol::{Namespace, TrustGenesis};
 
 async fn run(identity: Identity, genesis: TrustGenesis, storage: Storage) -> Result<()> {
-    let mut config: Config = Config::new(identity, genesis, storage)?;
-    config.namespace = Namespace::new("acme", 1)?;
+    let mut genesis = genesis;
+    genesis.namespace = Namespace::new("acme", 1)?;
+    let config: Config = Config::new(identity, genesis, storage)?;
     let federation = Federation::start(config).await?;
     // Use federation.node(), trust_view(), and journal() in business hooks.
     tokio::signal::ctrl_c().await?;

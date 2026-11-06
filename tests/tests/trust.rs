@@ -320,7 +320,7 @@ impl Fixture {
     fn new() -> Self {
         let roots: Vec<_> = (0..3).map(|_| Identity::generate()).collect();
         let genesis = TrustGenesis {
-            federation: "test-federation".into(),
+            namespace: protocol::Namespace::jlucraft(),
             quorum: 2,
             founders: roots
                 .iter()
@@ -343,7 +343,7 @@ impl Fixture {
     fn record(&self, action: TrustAction, keys: &[&Identity]) -> TrustRecord {
         let mut r = self.state.draft(action);
         for k in keys {
-            trust::sign(&mut r, k).unwrap();
+            trust::sign_with_namespace(&mut r, k, &protocol::Namespace::jlucraft()).unwrap();
         }
         r
     }
@@ -585,7 +585,9 @@ fn durable_prefix_rejects_rollback_fork_and_partial_tail() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("identity.jsonl");
     let pin = f.state.checkpoint().genesis.clone();
-    let mut log = TrustLog::open(&path, &f.genesis, &pin).unwrap();
+    let mut log =
+        TrustLog::open_with_namespace(&path, &f.genesis, &pin, protocol::Namespace::jlucraft())
+            .unwrap();
     let view = log.view(Duration::from_secs(60)).unwrap();
     assert!(view.state().is_err());
     log.mark_current().unwrap();
@@ -604,16 +606,26 @@ fn durable_prefix_rejects_rollback_fork_and_partial_tail() {
     let bytes = std::fs::read(&path).unwrap();
     drop(log);
     assert!(view.state().is_err());
-    let log = TrustLog::open(&path, &f.genesis, &pin).unwrap();
+    let log =
+        TrustLog::open_with_namespace(&path, &f.genesis, &pin, protocol::Namespace::jlucraft())
+            .unwrap();
     assert_eq!(log.state().checkpoint(), &checkpoint);
     assert_eq!(serde_json::to_vec(log.state()).unwrap(), state);
     drop(log);
     std::fs::write(&path, b"").unwrap();
-    assert!(TrustLog::open(&path, &f.genesis, &pin).is_err());
+    assert!(
+        TrustLog::open_with_namespace(&path, &f.genesis, &pin, protocol::Namespace::jlucraft())
+            .is_err()
+    );
     std::fs::write(&path, &bytes[..bytes.len() - 1]).unwrap();
-    assert!(TrustLog::open(&path, &f.genesis, &pin).is_err());
+    assert!(
+        TrustLog::open_with_namespace(&path, &f.genesis, &pin, protocol::Namespace::jlucraft())
+            .is_err()
+    );
     std::fs::write(&path, &bytes).unwrap();
-    let log = TrustLog::open(&path, &f.genesis, &pin).unwrap();
+    let log =
+        TrustLog::open_with_namespace(&path, &f.genesis, &pin, protocol::Namespace::jlucraft())
+            .unwrap();
     assert!(
         log.page(&TrustCheckpoint {
             head: "0".repeat(64),
@@ -632,10 +644,11 @@ fn business_history_replays_identity_at_action_time() {
     let phone = Identity::generate();
     let host = Identity::generate();
     let dir = tempfile::tempdir().unwrap();
-    let mut identity_log = TrustLog::open(
+    let mut identity_log = TrustLog::open_with_namespace(
         &dir.path().join("identity.jsonl"),
         &f.genesis,
         &f.state.checkpoint().genesis,
+        protocol::Namespace::jlucraft(),
     )
     .unwrap();
     let actions = [
@@ -672,8 +685,10 @@ fn business_history_replays_identity_at_action_time() {
     };
     let genesis = State::<EmptyDomain>::new(binding).unwrap();
     let path = dir.path().join("business.json");
-    let mut business = Journal::open(&path, genesis.clone()).unwrap();
-    let command = SignedCommand::sign::<EmptyDomain>(
+    let mut business =
+        Journal::open_with_namespace(&path, genesis.clone(), protocol::Namespace::jlucraft())
+            .unwrap();
+    let command = SignedCommand::sign_with_namespace::<EmptyDomain>(
         &phone,
         TrustedCommand {
             genesis: business.genesis_hash().into(),
@@ -688,6 +703,7 @@ fn business_history_replays_identity_at_action_time() {
                 },
             },
         },
+        &protocol::Namespace::jlucraft(),
     )
     .unwrap();
     business
@@ -708,7 +724,7 @@ fn business_history_replays_identity_at_action_time() {
         .history_since(business.identity_checkpoint())
         .unwrap();
     assert!(unchanged_history.records.is_empty());
-    let second = SignedCommand::sign::<EmptyDomain>(
+    let second = SignedCommand::sign_with_namespace::<EmptyDomain>(
         &phone,
         TrustedCommand {
             genesis: business.genesis_hash().into(),
@@ -723,6 +739,7 @@ fn business_history_replays_identity_at_action_time() {
                 },
             },
         },
+        &protocol::Namespace::jlucraft(),
     )
     .unwrap();
     business
@@ -750,7 +767,7 @@ fn business_history_replays_identity_at_action_time() {
     );
     identity_log.append(r.clone()).unwrap();
     f.state.apply(&r).unwrap();
-    let denied = SignedCommand::sign::<EmptyDomain>(
+    let denied = SignedCommand::sign_with_namespace::<EmptyDomain>(
         &phone,
         TrustedCommand {
             genesis: business.genesis_hash().into(),
@@ -765,6 +782,7 @@ fn business_history_replays_identity_at_action_time() {
                 },
             },
         },
+        &protocol::Namespace::jlucraft(),
     )
     .unwrap();
     assert!(
@@ -781,7 +799,8 @@ fn business_history_replays_identity_at_action_time() {
     );
     let expected = business.state().clone();
     drop(business);
-    let replay = Journal::open(&path, genesis).unwrap();
+    let replay =
+        Journal::open_with_namespace(&path, genesis, protocol::Namespace::jlucraft()).unwrap();
     assert_eq!(replay.state(), &expected);
     assert!(
         !replay
@@ -800,10 +819,11 @@ async fn network_sync_and_live_permission_revocation_use_one_identity_log() {
     let user = Identity::generate();
     let service = node::ServiceId::new();
     let dir = tempfile::tempdir().unwrap();
-    let mut log = TrustLog::open(
+    let mut log = TrustLog::open_with_namespace(
         &dir.path().join("source.jsonl"),
         &f.genesis,
         &f.state.checkpoint().genesis,
+        protocol::Namespace::jlucraft(),
     )
     .unwrap();
     for action in [
@@ -833,9 +853,12 @@ async fn network_sync_and_live_permission_revocation_use_one_identity_log() {
     log.mark_current().unwrap();
     let view = log.view(Duration::from_secs(60)).unwrap();
     let log = Arc::new(Mutex::new(log));
-    let mut server = node::Node::start(host_key, node::NodeConfig::default())
-        .await
-        .unwrap();
+    let mut server = node::Node::start(
+        host_key,
+        node::NodeConfig::new(protocol::Namespace::jlucraft()),
+    )
+    .await
+    .unwrap();
     let mut incoming = server.take_incoming().unwrap();
     let server = Arc::new(server);
     let authority = server.clone();
@@ -857,15 +880,16 @@ async fn network_sync_and_live_permission_revocation_use_one_identity_log() {
         })
         .await
         .unwrap();
-    let client = node::Node::start(user, node::NodeConfig::default())
+    let client = node::Node::start(user, node::NodeConfig::new(protocol::Namespace::jlucraft()))
         .await
         .unwrap();
     client.dial(server.addresses()[0].clone()).await.unwrap();
     let cache = Mutex::new(
-        TrustLog::open(
+        TrustLog::open_with_namespace(
             &dir.path().join("cache.jsonl"),
             &f.genesis,
             &f.state.checkpoint().genesis,
+            protocol::Namespace::jlucraft(),
         )
         .unwrap(),
     );
@@ -932,7 +956,7 @@ async fn network_sync_and_live_permission_revocation_use_one_identity_log() {
 #[test]
 fn identity_client_json_accepts_operations_and_rejects_unknown_fields() {
     let f = Fixture::new();
-    let mut input = serde_json::json!({"config": {"genesis": f.genesis,
+    let mut input = serde_json::json!({"config": {"namespace":{"organization":"jlucraft","version":1}, "genesis": f.genesis,
         "genesis_hash": f.state.checkpoint().genesis, "log": "/tmp/unused-identity-test",
         "peer": f.roots[0].peer_id().to_string(), "address": "/ip4/127.0.0.1/tcp/1"},
         "operation": "sync"});
@@ -1183,13 +1207,13 @@ fn genesis_rejects_an_empty_duplicate_or_unpinned_founder_roster() {
     };
     let pinned = |genesis: &TrustGenesis| TrustState::genesis_digest(genesis).unwrap();
     let empty = TrustGenesis {
-        federation: "test-federation".into(),
+        namespace: protocol::Namespace::jlucraft(),
         quorum: 1,
         founders: vec![],
     };
     assert!(TrustState::new(&empty, &pinned(&empty)).is_err());
     let duplicate_club = TrustGenesis {
-        federation: "test-federation".into(),
+        namespace: protocol::Namespace::jlucraft(),
         quorum: 1,
         founders: vec![
             founder("first", "club-0", &first),
@@ -1198,13 +1222,13 @@ fn genesis_rejects_an_empty_duplicate_or_unpinned_founder_roster() {
     };
     assert!(TrustState::new(&duplicate_club, &pinned(&duplicate_club)).is_err());
     let invalid_club = TrustGenesis {
-        federation: "test-federation".into(),
+        namespace: protocol::Namespace::jlucraft(),
         quorum: 1,
         founders: vec![founder("first", "", &first)],
     };
     assert!(TrustState::new(&invalid_club, &pinned(&invalid_club)).is_err());
     let weak_quorum = TrustGenesis {
-        federation: "test-federation".into(),
+        namespace: protocol::Namespace::jlucraft(),
         quorum: 1,
         founders: vec![
             founder("first", "club-0", &first),
@@ -1214,7 +1238,7 @@ fn genesis_rejects_an_empty_duplicate_or_unpinned_founder_roster() {
     };
     assert!(TrustState::new(&weak_quorum, &pinned(&weak_quorum)).is_err());
     let valid = TrustGenesis {
-        federation: "test-federation".into(),
+        namespace: protocol::Namespace::jlucraft(),
         quorum: 2,
         founders: vec![
             founder("first", "club-0", &first),
@@ -1269,10 +1293,11 @@ async fn replicated_business_replays_signatures_across_failover_and_revocation()
     let phone = Identity::generate();
     let host = Identity::generate();
     let mut f = Fixture::new();
-    let mut log = TrustLog::open(
+    let mut log = TrustLog::open_with_namespace(
         &dir.path().join("identity"),
         &f.genesis,
         &f.state.checkpoint().genesis,
+        protocol::Namespace::jlucraft(),
     )
     .unwrap();
     for action in [
@@ -1305,7 +1330,9 @@ async fn replicated_business_replays_signatures_across_failover_and_revocation()
     let mut nodes = Vec::new();
     for key in [host.clone(), Identity::generate(), Identity::generate()] {
         nodes.push(Arc::new(
-            Node::start(key, NodeConfig::default()).await.unwrap(),
+            Node::start(key, NodeConfig::new(protocol::Namespace::jlucraft()))
+                .await
+                .unwrap(),
         ));
     }
     let peers: BTreeMap<_, _> = nodes
@@ -1363,9 +1390,12 @@ async fn replicated_business_replays_signatures_across_failover_and_revocation()
     .unwrap();
     let follower = clusters.iter().find(|c| c.id != leader.id).unwrap();
     assert!(leader.response(old.peer_id()).await.is_err());
-    let phone_node = Node::start(phone.clone(), NodeConfig::default())
-        .await
-        .unwrap();
+    let phone_node = Node::start(
+        phone.clone(),
+        NodeConfig::new(protocol::Namespace::jlucraft()),
+    )
+    .await
+    .unwrap();
     phone_node
         .dial(follower.node.addresses()[0].clone())
         .await
@@ -1464,9 +1494,10 @@ async fn replicated_business_replays_signatures_across_failover_and_revocation()
     drop(leader);
     drop(clusters);
     for (i, node) in nodes.into_iter().enumerate() {
-        let reopened = Store::open(
+        let reopened = Store::open_with_namespace(
             &dir.path().join(format!("raft-{i}")),
             Cluster::genesis(genesis.clone(), &peers).unwrap(),
+            protocol::Namespace::jlucraft(),
         )
         .unwrap();
         assert_eq!(

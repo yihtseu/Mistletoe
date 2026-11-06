@@ -10,6 +10,155 @@ use state::{EmptyDomain, governance::Action};
 use std::time::Duration;
 
 #[test]
+fn genesis_namespace_is_covered_by_digest_and_is_the_only_identity_pin() {
+    let root = Identity::generate();
+    let genesis = protocol::TrustGenesis {
+        namespace: Namespace::jlucraft(),
+        founders: vec![protocol::TrustFounder {
+            member: "chair".into(),
+            club: "club".into(),
+            public_key: root.public_key().encode_protobuf(),
+        }],
+        quorum: 1,
+    };
+    let pin = trust::TrustState::genesis_digest(&genesis).unwrap();
+    assert_eq!(
+        pin,
+        protocol::digest(&serde_json::to_vec(&genesis).unwrap())
+    );
+    let state = trust::TrustState::new(&genesis, &pin).unwrap();
+    let record = state.draft(protocol::TrustAction::RevokePermission {
+        id: "unused".into(),
+    });
+    assert_eq!(record.federation, genesis.namespace.organization);
+    for namespace in [
+        Namespace::new("other", 1).unwrap(),
+        Namespace::new("jlucraft", 2).unwrap(),
+        Namespace {
+            signing_version: 2,
+            ..Namespace::jlucraft()
+        },
+    ] {
+        let mut other = genesis.clone();
+        other.namespace = namespace.clone();
+        let other_pin = trust::TrustState::genesis_digest(&other).unwrap();
+        assert_ne!(pin, other_pin);
+        assert_eq!(
+            trust::TrustState::new(&other, &other_pin)
+                .unwrap()
+                .checkpoint()
+                .genesis,
+            other_pin
+        );
+        assert!(trust::TrustState::new(&other, &pin).is_err());
+        let replay = trust::TrustState::new_with_namespace(&genesis, &pin, namespace.clone());
+        if namespace.same_signing_domain(&genesis.namespace) {
+            assert_eq!(replay.unwrap().checkpoint(), state.checkpoint());
+        } else {
+            assert!(replay.is_err());
+        }
+    }
+}
+
+#[test]
+fn wire_upgrade_preserves_all_three_signed_payloads() {
+    let first = Namespace::jlucraft();
+    let next = Namespace::new("jlucraft", 2).unwrap();
+    let key = Identity::generate();
+    let ids = support::Identities::new(&[(&key, "admin", "club")], "admin");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("identity");
+    let genesis = ids.log.genesis().clone();
+    let checkpoint = ids.log.state().checkpoint().clone();
+    let mut original = authority::trust::TrustLog::open_with_namespace(
+        &path,
+        &genesis,
+        &checkpoint.genesis,
+        first.clone(),
+    )
+    .unwrap();
+    for record in ids.log.history_since(None).unwrap().records {
+        original.append(record).unwrap();
+    }
+    drop(original);
+    let upgraded = authority::trust::TrustLog::open_with_namespace(
+        &path,
+        &genesis,
+        &checkpoint.genesis,
+        next.clone(),
+    )
+    .unwrap();
+    assert_eq!(upgraded.state().checkpoint(), &checkpoint);
+    assert_eq!(upgraded.state().namespace(), &next);
+    let mut record = ids
+        .log
+        .state()
+        .draft(protocol::TrustAction::RevokePermission {
+            id: "unused".into(),
+        });
+    trust::sign_with_namespace(&mut record, &key, &first).unwrap();
+    trust::verify_signatures_with_namespace(&record, &next).unwrap();
+    let mut resigned = record.clone();
+    resigned.signatures.clear();
+    trust::sign_with_namespace(&mut resigned, &key, &next).unwrap();
+    assert_eq!(record, resigned);
+
+    let command = TrustedCommand {
+        genesis: "a".repeat(64),
+        previous: "b".repeat(64),
+        identity: ids.log.state().checkpoint().clone(),
+        command: Command {
+            revision: 0,
+            expires_ms: 60_000,
+            action: Action::<EmptyDomain>::AnchorDigest {
+                id: "document".into(),
+                digest: "c".repeat(64),
+            },
+        },
+    };
+    let signed = SignedCommand::sign_with_namespace(&key, command.clone(), &first).unwrap();
+    signed.verify_with_namespace::<EmptyDomain>(&next).unwrap();
+    let resigned = SignedCommand::sign_with_namespace(&key, command, &next).unwrap();
+    assert_eq!(signed.signature, resigned.signature);
+    assert_eq!(signed.payload, resigned.payload);
+
+    let request = mcp::canonical_request("ping", None);
+    let claims = McpClaims {
+        signer: key.peer_id().to_string(),
+        public_key: Base::Base64Pad.encode(key.public_key().encode_protobuf()),
+        aud: McpAudience {
+            gateway: "relay".into(),
+            peer: "host".into(),
+            service: "gateway".into(),
+            tool: "ping".into(),
+        },
+        iat_ms: 1,
+        exp_ms: 60_000,
+        nonce: "wire-upgrade".into(),
+        digest: mcp::request_digest(&request).unwrap(),
+    };
+    let signed = mcp::sign_with_namespace(claims.clone(), &key, &first).unwrap();
+    let resigned = mcp::sign_with_namespace(claims, &key, &next).unwrap();
+    assert_eq!(signed, resigned);
+    let cache = mcp::ReplayCache::default();
+    mcp::verify_with_namespace(
+        &signed,
+        1,
+        &mcp::Expected {
+            gateway: "relay",
+            peer: "host",
+            service: "gateway",
+            tool: "ping",
+            allowed_drift_ms: 0,
+            request: &request,
+            replay_cache: &cache,
+        },
+        &next,
+    )
+    .unwrap();
+}
+
+#[test]
 fn custom_namespace_signatures_reject_cross_namespace_and_replay_durable_history() {
     let namespace = Namespace::new("acme", 2).unwrap();
     let admin = Identity::generate();
@@ -25,9 +174,11 @@ fn custom_namespace_signatures_reject_cross_namespace_and_replay_durable_history
             id: "unused".into(),
         });
     trust::sign_with_namespace(&mut record, &ids.root("club"), &namespace).unwrap();
-    assert!(trust::verify_signatures(&record).is_err());
+    assert!(
+        trust::verify_signatures_with_namespace(&record, &protocol::Namespace::jlucraft()).is_err()
+    );
     assert!(trust::verify_signatures_with_namespace(&record, &namespace).is_ok());
-    // Namespace is runtime context; serialized identity state and genesis stay unchanged.
+    // Identity state derives its namespace from the pinned genesis.
     let roots = ids.log.genesis();
     let pin = ids.log.state().checkpoint().genesis.clone();
     assert_eq!(
@@ -60,11 +211,15 @@ fn custom_namespace_signatures_reject_cross_namespace_and_replay_durable_history
         &namespace,
     )
     .unwrap();
-    assert!(command.verify::<EmptyDomain>().is_err());
+    assert!(
+        command
+            .verify_with_namespace::<EmptyDomain>(&protocol::Namespace::jlucraft())
+            .is_err()
+    );
     assert!(
         command
             .verify_with_namespace::<EmptyDomain>(&Namespace::new("acme", 3).unwrap())
-            .is_err()
+            .is_ok()
     );
     command
         .verify_with_namespace::<EmptyDomain>(&namespace)
@@ -79,8 +234,12 @@ fn custom_namespace_signatures_reject_cross_namespace_and_replay_durable_history
         .unwrap();
     let head = journal.head().unwrap();
     drop(journal);
-    assert!(Journal::open(&path, genesis.clone()).is_err());
-    let reopened = Journal::open_with_namespace(&path, genesis, namespace).unwrap();
+    assert!(
+        Journal::open_with_namespace(&path, genesis.clone(), protocol::Namespace::jlucraft())
+            .is_err()
+    );
+    let reopened =
+        Journal::open_with_namespace(&path, genesis, Namespace::new("acme", 3).unwrap()).unwrap();
     assert_eq!(reopened.state().revision, 1);
     assert_eq!(reopened.head().unwrap(), head);
 }
@@ -104,7 +263,8 @@ fn custom_namespace_envelopes_reject_cross_namespace_before_consuming_nonce() {
         nonce: "namespace-nonce".into(),
         digest: mcp::request_digest(&request).unwrap(),
     };
-    let default = mcp::sign(claims.clone(), &key).unwrap();
+    let default =
+        mcp::sign_with_namespace(claims.clone(), &key, &protocol::Namespace::jlucraft()).unwrap();
     let signed = mcp::sign_with_namespace(claims, &key, &namespace).unwrap();
     assert_ne!(default.signature, signed.signature);
     let cache = mcp::ReplayCache::default();
@@ -118,7 +278,7 @@ fn custom_namespace_envelopes_reject_cross_namespace_before_consuming_nonce() {
         replay_cache: &cache,
     };
     assert!(matches!(
-        mcp::verify(&signed, 1, &expected),
+        mcp::verify_with_namespace(&signed, 1, &expected, &protocol::Namespace::jlucraft()),
         Err(mcp::Error::Signature)
     ));
     assert!(matches!(
@@ -142,7 +302,7 @@ async fn custom_namespace_nodes_discover_only_their_own_services()
             NodeConfig {
                 namespace: namespace.clone(),
                 discovery_server: true,
-                ..Default::default()
+                ..NodeConfig::new(namespace.clone())
             },
         )
         .await?;
@@ -151,7 +311,7 @@ async fn custom_namespace_nodes_discover_only_their_own_services()
             NodeConfig {
                 namespace,
                 bootstrap: host.addresses(),
-                ..Default::default()
+                ..NodeConfig::new(protocol::Namespace::jlucraft())
             },
         )
         .await?;
@@ -160,7 +320,7 @@ async fn custom_namespace_nodes_discover_only_their_own_services()
             NodeConfig {
                 namespace: Namespace::new("other", 2)?,
                 bootstrap: host.addresses(),
-                ..Default::default()
+                ..NodeConfig::new(Namespace::new("other", 2)?)
             },
         )
         .await?;
@@ -264,7 +424,10 @@ async fn custom_namespace_consensus_store_replays_signed_commands_and_snapshots(
         .unwrap();
     assert_eq!(target.state().await.revision, 1);
     drop(store);
-    assert!(Store::open(&path, genesis.clone()).is_err());
+    assert!(
+        Store::open_with_namespace(&path, genesis.clone(), protocol::Namespace::jlucraft())
+            .is_err()
+    );
     let reopened = Store::open_with_namespace(&path, genesis, namespace).unwrap();
     assert_eq!(reopened.state().await.revision, 1);
 }

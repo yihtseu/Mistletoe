@@ -2,7 +2,7 @@
 use crate::{Identity, Multiaddr, Node, PeerId, Result};
 use authority::journal::{self, Command, Request, SignedCommand, TrustedCommand};
 pub use authority::trust::{TrustLog, TrustView, request, synchronize};
-pub use identity::trust::{TrustState, sign};
+pub use identity::trust::{TrustState, sign_with_namespace};
 pub use protocol::{
     TrustAction, TrustCheckpoint, TrustGenesis, TrustRecord, TrustRequest, TrustResponse,
 };
@@ -54,7 +54,6 @@ pub async fn execute<D: Domain>(
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
-    #[serde(default, skip_serializing_if = "protocol::Namespace::is_default")]
     pub namespace: protocol::Namespace,
     pub genesis: TrustGenesis,
     pub genesis_hash: String,
@@ -122,10 +121,7 @@ pub async fn execute_identity(identity: Identity, input: Input) -> Result<serde_
     }
     let node = Node::start(
         identity.clone(),
-        crate::NodeConfig {
-            namespace: input.config.namespace.clone(),
-            ..Default::default()
-        },
+        crate::NodeConfig::new(input.config.namespace.clone()),
     )
     .await?;
     let result = async {
@@ -186,9 +182,6 @@ pub async fn execute_identity(identity: Identity, input: Input) -> Result<serde_
 }
 
 /// Offline audit only: this proves a prefix, never that no later revocation exists.
-pub fn review(genesis: TrustGenesis, pinned: &str, records: &[TrustRecord]) -> Result<TrustState> {
-    review_with_namespace(genesis, pinned, records, &protocol::Namespace::default())
-}
 pub fn review_with_namespace(
     genesis: TrustGenesis,
     pinned: &str,
@@ -226,7 +219,7 @@ pub async fn fetch_identity_genesis(
     let response = request(node, peer, TrustRequest::Genesis).await?;
     let genesis = unwrap_genesis(response.error, response.genesis)?;
     let pin = TrustState::genesis_digest(&genesis)?;
-    TrustState::new(&genesis, &pin)?;
+    TrustState::new_with_namespace(&genesis, &pin, node.namespace().clone())?;
     Ok((genesis, pin))
 }
 
@@ -284,7 +277,7 @@ where
     history_since_with_namespace(
         genesis_hash,
         checkpoint,
-        &protocol::Namespace::default(),
+        &protocol::Namespace::jlucraft(),
         fetch,
     )
     .await
@@ -361,7 +354,7 @@ mod history_tests {
     fn history() -> (TrustGenesis, String, Vec<TrustRecord>, Vec<TrustCheckpoint>) {
         let root = Identity::generate();
         let genesis = TrustGenesis {
-            federation: "history-test".into(),
+            namespace: protocol::Namespace::jlucraft(),
             quorum: 1,
             founders: vec![TrustFounder {
                 member: "chair".into(),
@@ -381,7 +374,7 @@ mod history_tests {
                 evidence: "manual".into(),
                 verifier: None,
             });
-            sign(&mut record, &root).unwrap();
+            sign_with_namespace(&mut record, &root, &genesis.namespace).unwrap();
             state.apply(&record).unwrap();
             records.push(record);
             checkpoints.push(state.checkpoint().clone());

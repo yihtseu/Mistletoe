@@ -1,105 +1,143 @@
-//! Runtime wire namespace. Defaults preserve the original protocol and signing bytes.
+//! Federation identity with independent wire and signing versions.
 use crate::*;
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(deny_unknown_fields)]
 pub struct Namespace {
     pub organization: String,
-    pub version: u32,
+    #[serde(alias = "version")]
+    pub wire_version: u32,
+    #[serde(default = "initial_signing_version")]
+    pub signing_version: u32,
 }
-impl Default for Namespace {
-    fn default() -> Self {
-        Self {
-            organization: "jlucraft".into(),
-            version: 1,
-        }
-    }
+const MAX_ORGANIZATION_BYTES: usize = 64;
+const fn initial_signing_version() -> u32 {
+    1
 }
 impl Namespace {
-    pub fn new(organization: impl Into<String>, version: u32) -> Result<Self> {
+    pub fn jlucraft() -> Self {
+        Self {
+            organization: "jlucraft".into(),
+            wire_version: 1,
+            signing_version: initial_signing_version(),
+        }
+    }
+    pub fn new(organization: impl Into<String>, wire_version: u32) -> Result<Self> {
         let namespace = Self {
             organization: organization.into(),
-            version,
+            wire_version,
+            signing_version: initial_signing_version(),
         };
         namespace.validate()?;
         Ok(namespace)
     }
-    pub fn is_default(&self) -> bool {
-        self == &Self::default()
-    }
     pub fn validate(&self) -> Result<()> {
         if self.organization.is_empty()
-            || self.organization.len() > 64
-            || self.version == 0
+            || self.organization.len() > MAX_ORGANIZATION_BYTES
+            || self.wire_version == 0
+            || self.signing_version == 0
             || !self
                 .organization
                 .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
         {
-            return Err(Error::protocol("invalid protocol namespace"));
+            return Err(Error::protocol(
+                "invalid protocol namespace: organization must contain 1-64 lowercase ASCII letters, digits, or hyphens; versions must be positive",
+            ));
         }
         Ok(())
     }
+    /// A transport upgrade does not change the identity's signature domains.
+    pub fn same_signing_domain(&self, other: &Self) -> bool {
+        self.organization == other.organization && self.signing_version == other.signing_version
+    }
     pub fn directory_protocol(&self) -> String {
-        format!("/{}/union/directory/{}", self.organization, self.version)
+        format!(
+            "/{}/union/directory/{}",
+            self.organization, self.wire_version
+        )
     }
     pub fn governance_protocol(&self) -> String {
-        format!("/{}/union/application/{}", self.organization, self.version)
+        format!(
+            "/{}/union/application/{}",
+            self.organization, self.wire_version
+        )
     }
     pub fn events_protocol(&self) -> String {
         format!(
             "/{}/union/application-events/{}",
-            self.organization, self.version
+            self.organization, self.wire_version
         )
     }
     pub fn raft_protocol(&self) -> String {
-        format!("/{}/union/raft/{}", self.organization, self.version)
+        format!("/{}/union/raft/{}", self.organization, self.wire_version)
     }
     pub fn session_protocol(&self) -> String {
-        format!("/{}/union/session/{}", self.organization, self.version)
+        format!("/{}/union/session/{}", self.organization, self.wire_version)
     }
     pub fn documents_protocol(&self) -> String {
-        format!("/{}/union/documents/{}", self.organization, self.version)
+        format!(
+            "/{}/union/documents/{}",
+            self.organization, self.wire_version
+        )
     }
     pub fn trust_protocol(&self) -> String {
-        format!("/{}/union/trust/{}", self.organization, self.version)
+        format!("/{}/union/trust/{}", self.organization, self.wire_version)
     }
     pub fn kad_protocol(&self) -> String {
-        format!("/{}/union/kad/{}", self.organization, self.version)
+        format!("/{}/union/kad/{}", self.organization, self.wire_version)
     }
     pub fn node_protocol(&self) -> String {
-        format!("/{}/union/{}", self.organization, self.version)
+        format!("/{}/union/{}", self.organization, self.wire_version)
     }
     pub fn notifications_protocol(&self) -> String {
-        format!("/{}/notifications/{}", self.organization, self.version)
+        format!("/{}/notifications/{}", self.organization, self.wire_version)
     }
     pub fn mcp_envelope_header(&self) -> String {
-        format!("x-{}-envelope", self.organization.to_ascii_lowercase())
+        format!("x-{}-envelope", self.organization)
     }
     pub fn mcp_service_name(&self) -> String {
         format!("{}-control", self.organization)
     }
     pub fn ops_protocol(&self) -> String {
-        format!("{}/federated-ops/{}", self.organization, self.version)
+        format!("{}/federated-ops/{}", self.organization, self.wire_version)
     }
     pub fn protocol_key(&self, protocol: &str) -> String {
-        format!("{}/protocol/{protocol}", self.organization)
+        self.discovery_key("protocol", protocol)
     }
     pub fn service_key(&self, service: &str) -> String {
-        format!("{}/service/{service}", self.organization)
+        self.discovery_key("service", service)
+    }
+    fn discovery_key(&self, kind: &str, value: &str) -> String {
+        if self.wire_version == 1 {
+            format!("{}/{kind}/{value}", self.organization)
+        } else {
+            format!(
+                "{}/wire/{}/{kind}/{value}",
+                self.organization, self.wire_version
+            )
+        }
     }
     pub fn mcp_envelope_domain(&self) -> Vec<u8> {
-        format!("{}/mcp/envelope/{}\0", self.organization, self.version).into_bytes()
+        format!(
+            "{}/mcp/envelope/{}\0",
+            self.organization, self.signing_version
+        )
+        .into_bytes()
     }
     pub fn governance_trusted_domain(&self) -> Vec<u8> {
         format!(
             "{}/governance/trusted/{}\0",
-            self.organization, self.version
+            self.organization, self.signing_version
         )
         .into_bytes()
     }
     pub fn trust_signing_domain(&self) -> Vec<u8> {
-        format!("{}/union/trust/{}\0", self.organization, self.version).into_bytes()
+        format!(
+            "{}/union/trust/{}\0",
+            self.organization, self.signing_version
+        )
+        .into_bytes()
     }
 
     /// Keep default protocol constants usable by existing callers with a configured node.
@@ -127,7 +165,7 @@ mod tests {
     use super::*;
     #[test]
     fn default_namespace_preserves_every_wire_byte() {
-        let n = Namespace::default();
+        let n = Namespace::jlucraft();
         assert_eq!(n.mcp_service_name(), "jlucraft-control");
         assert_eq!(n.mcp_envelope_header(), MCP_ENVELOPE_HEADER);
         assert_eq!(
@@ -164,14 +202,14 @@ mod tests {
         let n = Namespace::new("acme", 7).unwrap();
         assert_eq!(n.node_protocol(), "/acme/union/7");
         assert_eq!(n.kad_protocol(), "/acme/union/kad/7");
-        assert_eq!(n.protocol_key("p"), "acme/protocol/p");
-        assert_eq!(n.service_key("s"), "acme/service/s");
-        assert_eq!(n.mcp_envelope_domain(), b"acme/mcp/envelope/7\0");
+        assert_eq!(n.protocol_key("p"), "acme/wire/7/protocol/p");
+        assert_eq!(n.service_key("s"), "acme/wire/7/service/s");
+        assert_eq!(n.mcp_envelope_domain(), b"acme/mcp/envelope/1\0");
         assert_eq!(
             n.governance_trusted_domain(),
-            b"acme/governance/trusted/7\0"
+            b"acme/governance/trusted/1\0"
         );
-        assert_eq!(n.trust_signing_domain(), b"acme/union/trust/7\0");
+        assert_eq!(n.trust_signing_domain(), b"acme/union/trust/1\0");
         assert_eq!(
             n.resolve_protocol(GOVERNANCE_PROTOCOL),
             n.governance_protocol()
@@ -181,5 +219,101 @@ mod tests {
             assert!(Namespace::new(organization, 1).is_err());
         }
         assert!(Namespace::new("acme", 0).is_err());
+    }
+
+    #[test]
+    fn wire_version_changes_protocols_and_kad_keys_but_not_signing_domains() {
+        let first = Namespace::jlucraft();
+        let next = Namespace::new("jlucraft", 2).unwrap();
+        for protocol in [
+            DIRECTORY_PROTOCOL,
+            GOVERNANCE_PROTOCOL,
+            EVENTS_PROTOCOL,
+            RAFT_PROTOCOL,
+            OPS_PROTOCOL,
+            SESSION_PROTOCOL,
+            DOCUMENT_PROTOCOL,
+            TRUST_PROTOCOL,
+            KAD_PROTOCOL,
+            NODE_PROTOCOL,
+            APPLICATION_PUSH_PROTOCOL,
+        ] {
+            assert_ne!(
+                first.resolve_protocol(protocol),
+                next.resolve_protocol(protocol)
+            );
+        }
+        assert_ne!(first.protocol_key("p"), next.protocol_key("p"));
+        assert_ne!(first.service_key("s"), next.service_key("s"));
+        assert_eq!(first.mcp_envelope_domain(), next.mcp_envelope_domain());
+        assert_eq!(
+            first.governance_trusted_domain(),
+            next.governance_trusted_domain()
+        );
+        assert_eq!(first.trust_signing_domain(), next.trust_signing_domain());
+        let mut new_signing = next.clone();
+        new_signing.signing_version = 2;
+        assert_eq!(next.node_protocol(), new_signing.node_protocol());
+        assert_eq!(next.protocol_key("p"), new_signing.protocol_key("p"));
+        assert_eq!(next.service_key("s"), new_signing.service_key("s"));
+        assert_ne!(
+            next.mcp_envelope_domain(),
+            new_signing.mcp_envelope_domain()
+        );
+        assert_ne!(
+            next.governance_trusted_domain(),
+            new_signing.governance_trusted_domain()
+        );
+        assert_ne!(
+            next.trust_signing_domain(),
+            new_signing.trust_signing_domain()
+        );
+    }
+
+    #[test]
+    fn namespace_validation_rejects_ambiguous_headers_and_invalid_versions() {
+        for organization in [
+            "",
+            "ACME",
+            "acMe",
+            "ac_me",
+            "ac.me",
+            "a/b",
+            "a\0",
+            "a b",
+            "吉林",
+            &"a".repeat(MAX_ORGANIZATION_BYTES + 1),
+        ] {
+            assert!(Namespace::new(organization, 1).is_err(), "{organization:?}");
+        }
+        for organization in ["a", "acme-01", &"a".repeat(MAX_ORGANIZATION_BYTES)] {
+            Namespace::new(organization, 1).unwrap();
+        }
+        let mut namespace = Namespace::jlucraft();
+        namespace.wire_version = 0;
+        assert!(namespace.validate().is_err());
+        namespace.wire_version = 1;
+        namespace.signing_version = 0;
+        assert!(namespace.validate().is_err());
+    }
+
+    #[test]
+    fn namespace_config_requires_identity_and_defaults_only_signing_version() {
+        let legacy: Namespace =
+            serde_json::from_str(r#"{"organization":"jlucraft","version":1}"#).unwrap();
+        assert_eq!(legacy, Namespace::jlucraft());
+        assert_eq!(
+            serde_json::to_value(&legacy).unwrap(),
+            serde_json::json!({
+                "organization":"jlucraft", "wire_version":1, "signing_version":1
+            })
+        );
+        for missing in [
+            r#"{}"#,
+            r#"{"organization":"jlucraft"}"#,
+            r#"{"wire_version":1}"#,
+        ] {
+            assert!(serde_json::from_str::<Namespace>(missing).is_err());
+        }
     }
 }

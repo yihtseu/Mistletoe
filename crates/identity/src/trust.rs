@@ -67,9 +67,7 @@ pub struct Succession {
 /// Construct only from a pinned genesis followed by verified records, never a remote snapshot.
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct TrustState {
-    #[serde(skip)]
     namespace: Namespace,
-    federation: String,
     checkpoint: TrustCheckpoint,
     members: BTreeMap<String, BTreeSet<String>>,
     devices: BTreeMap<String, String>,
@@ -88,7 +86,7 @@ pub struct TrustState {
 }
 impl TrustState {
     pub fn new(genesis: &TrustGenesis, pinned: &str) -> Result<Self> {
-        Self::new_with_namespace(genesis, pinned, Namespace::default())
+        Self::new_with_namespace(genesis, pinned, genesis.namespace.clone())
     }
     pub fn new_with_namespace(
         genesis: &TrustGenesis,
@@ -96,7 +94,12 @@ impl TrustState {
         namespace: Namespace,
     ) -> Result<Self> {
         namespace.validate()?;
-        identifier(&genesis.federation)?;
+        genesis.namespace.validate()?;
+        if !namespace.same_signing_domain(&genesis.namespace) {
+            return Err(Error::protocol(
+                "namespace signing domain does not match identity genesis",
+            ));
+        }
         if genesis.founders.is_empty() || genesis.founders.len() > MAX_CHAIRS {
             return Err(Error::Capacity);
         }
@@ -106,7 +109,6 @@ impl TrustState {
         }
         let mut state = Self {
             namespace,
-            federation: genesis.federation.clone(),
             checkpoint: TrustCheckpoint {
                 genesis: hash.clone(),
                 sequence: 0,
@@ -149,6 +151,7 @@ impl TrustState {
         &self.namespace
     }
     pub fn genesis_digest(genesis: &TrustGenesis) -> Result<String> {
+        genesis.namespace.validate()?;
         Ok(digest(&json(genesis)?))
     }
     pub fn checkpoint(&self) -> &TrustCheckpoint {
@@ -197,7 +200,7 @@ impl TrustState {
     }
     pub fn draft(&self, action: TrustAction) -> TrustRecord {
         TrustRecord {
-            federation: self.federation.clone(),
+            federation: self.namespace.organization.clone(),
             genesis: self.checkpoint.genesis.clone(),
             sequence: self.checkpoint.sequence + 1,
             previous: self.checkpoint.head.clone(),
@@ -207,7 +210,7 @@ impl TrustState {
     }
     pub fn apply(&mut self, record: &TrustRecord) -> Result<()> {
         if json(record)?.len() > MAX_TRUST_RECORD
-            || record.federation != self.federation
+            || record.federation != self.namespace.organization
             || record.genesis != self.checkpoint.genesis
             || record.previous != self.checkpoint.head
             || Some(record.sequence) != self.checkpoint.sequence.checked_add(1)
@@ -577,6 +580,7 @@ impl TrustState {
     }
 }
 fn signing_bytes(record: &TrustRecord, namespace: &Namespace) -> Result<Vec<u8>> {
+    namespace.validate()?;
     let mut unsigned = record.clone();
     unsigned.signatures.clear();
     Ok([
@@ -584,9 +588,6 @@ fn signing_bytes(record: &TrustRecord, namespace: &Namespace) -> Result<Vec<u8>>
         &json(&unsigned)?,
     ]
     .concat())
-}
-pub fn sign(record: &mut TrustRecord, identity: &Identity) -> Result<()> {
-    sign_with_namespace(record, identity, &Namespace::default())
 }
 pub fn sign_with_namespace(
     record: &mut TrustRecord,
@@ -606,9 +607,6 @@ pub fn sign_with_namespace(
         .signatures
         .sort_by(|a, b| a.public_key.cmp(&b.public_key));
     Ok(())
-}
-pub fn verify_signatures(record: &TrustRecord) -> Result<BTreeSet<String>> {
-    verify_signatures_with_namespace(record, &Namespace::default())
 }
 pub fn verify_signatures_with_namespace(
     record: &TrustRecord,

@@ -13,7 +13,7 @@ impl Fixture {
     fn new(capacity: usize) -> Self {
         let signer = Identity::generate();
         let config = Config {
-            namespace: Namespace::default(),
+            namespace: Namespace::jlucraft(),
             relay_peer: Identity::generate().peer_id().to_string(),
             principals: vec![Principal {
                 peer: signer.peer_id().to_string(),
@@ -177,9 +177,13 @@ fn wrong_audience_is_forbidden_without_consuming_nonce() {
             _ => claims.aud.tool = "wrong".into(),
         }
         assert_eq!(
-            f.verify(envelope::sign(claims, &f.signer).unwrap(), &body)
-                .unwrap_err()
-                .status_code(),
+            f.verify(
+                envelope::sign_with_namespace(claims, &f.signer, &protocol::Namespace::jlucraft())
+                    .unwrap(),
+                &body
+            )
+            .unwrap_err()
+            .status_code(),
             403
         );
     }
@@ -309,7 +313,7 @@ fn journal_forwarding_preserves_pin_envelope_command_and_history() {
     assert!(matches!(exchange.request, Request::Snapshot));
     let history = TrustHistory {
         genesis: protocol::TrustGenesis {
-            federation: "fixture".into(),
+            namespace: protocol::Namespace::jlucraft(),
             founders: vec![],
             quorum: 0,
         },

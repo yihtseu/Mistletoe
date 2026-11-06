@@ -105,9 +105,6 @@ pub struct TrustLog {
     updates: watch::Sender<Verified>,
 }
 impl TrustLog {
-    pub fn open(path: &Path, genesis: &TrustGenesis, pinned: &str) -> Result<Self> {
-        Self::open_with_namespace(path, genesis, pinned, protocol::Namespace::default())
-    }
     pub fn open_with_namespace(
         path: &Path,
         genesis: &TrustGenesis,

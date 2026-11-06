@@ -16,7 +16,7 @@ pub struct Identities {
 }
 impl Identities {
     pub fn new(members: &[(&Identity, &str, &str)], admin: &str) -> Self {
-        Self::new_with_namespace(members, admin, Default::default())
+        Self::new_with_namespace(members, admin, authority::protocol::Namespace::jlucraft())
     }
     pub fn new_with_namespace(
         members: &[(&Identity, &str, &str)],
@@ -28,7 +28,7 @@ impl Identities {
             .map(|(_, _, club)| (club.to_string(), Identity::generate()))
             .collect();
         let genesis = TrustGenesis {
-            federation: "test-federation".into(),
+            namespace: namespace.clone(),
             quorum: roots.len(),
             founders: roots
                 .iter()
@@ -135,7 +135,7 @@ impl Identities {
         now: u64,
         action: Action<D>,
     ) -> authority::Result<()> {
-        let command = SignedCommand::sign(
+        let command = SignedCommand::sign_with_namespace(
             key,
             TrustedCommand {
                 genesis: journal.genesis_hash().into(),
@@ -147,6 +147,7 @@ impl Identities {
                     action,
                 },
             },
+            journal.namespace(),
         )?;
         journal.execute(
             command,

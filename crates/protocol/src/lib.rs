@@ -992,7 +992,7 @@ pub struct TrustFounder {
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct TrustGenesis {
-    pub federation: String,
+    pub namespace: Namespace,
     pub founders: Vec<TrustFounder>,
     pub quorum: usize,
 }

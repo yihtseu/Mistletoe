@@ -10,7 +10,7 @@ const NETWORK_DEADLINE: Duration = Duration::from_secs(45);
 
 fn genesis(root: &Identity) -> TrustGenesis {
     TrustGenesis {
-        federation: "example".into(),
+        namespace: protocol::Namespace::jlucraft(),
         founders: vec![TrustFounder {
             member: "founder".into(),
             club: "organization".into(),
@@ -32,7 +32,7 @@ fn config(root: &Identity, identity: Identity, dir: &Path, name: &str) -> Config
     config.network = NodeConfig {
         listen: vec!["/ip4/127.0.0.1/tcp/0".parse().unwrap()],
         discovery_server: true,
-        ..Default::default()
+        ..NodeConfig::new(protocol::Namespace::jlucraft())
     };
     config
 }
@@ -90,9 +90,11 @@ async fn empty_domain_federations_sync_trust_accept_governance_and_emit_events()
         let mut records = Vec::new();
         for action in actions {
             let mut record = state.draft(action);
-            trust::sign(&mut record, &root).unwrap();
+            trust::sign_with_namespace(&mut record, &root, &protocol::Namespace::jlucraft())
+                .unwrap();
             if records.is_empty() {
-                trust::sign(&mut record, &member).unwrap();
+                trust::sign_with_namespace(&mut record, &member, &protocol::Namespace::jlucraft())
+                    .unwrap();
             }
             state.apply(&record).unwrap();
             let response = authority::trust::request(
@@ -133,7 +135,7 @@ async fn empty_domain_federations_sync_trust_accept_governance_and_emit_events()
             let journal = host.journal();
             let journal = journal.lock().await;
             let pin = journal.genesis_hash().to_owned();
-            let command = SignedCommand::sign(
+            let command = SignedCommand::sign_with_namespace(
                 &member,
                 TrustedCommand {
                     genesis: pin.clone(),
@@ -148,6 +150,7 @@ async fn empty_domain_federations_sync_trust_accept_governance_and_emit_events()
                         },
                     },
                 },
+                &protocol::Namespace::jlucraft(),
             )
             .unwrap();
             (pin, command)
@@ -203,10 +206,14 @@ async fn custom_namespace_federations_cannot_see_each_other() {
         let dir = tempfile::tempdir().unwrap();
         let mut acme = config(&root, root.clone(), dir.path(), "acme");
         acme.namespace = Namespace::new("acme", 1).unwrap();
+        acme.genesis.namespace = acme.namespace.clone();
+        acme.binding.genesis = trust::TrustState::genesis_digest(&acme.genesis).unwrap();
         // The assembly namespace overrides conflicting transport input.
         let acme: Federation = Federation::start(acme).await.unwrap();
         let mut other = config(&root, Identity::generate(), dir.path(), "other");
         other.namespace = Namespace::new("other", 1).unwrap();
+        other.genesis.namespace = other.namespace.clone();
+        other.binding.genesis = trust::TrustState::genesis_digest(&other.genesis).unwrap();
         other.network.namespace = Namespace::new("acme", 1).unwrap();
         other.network.bootstrap = acme.node().addresses();
         let other: Federation = Federation::start(other).await.unwrap();

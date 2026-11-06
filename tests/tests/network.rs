@@ -11,7 +11,7 @@ fn config(address: &str) -> Result<NodeConfig, Box<dyn std::error::Error + Send 
     Ok(NodeConfig {
         listen: vec![address.parse()?],
         hole_punching: false,
-        ..NodeConfig::default()
+        ..NodeConfig::new(protocol::Namespace::jlucraft())
     })
 }
 
@@ -64,7 +64,7 @@ async fn transfer(client: &Node, server: &mut Node) -> TestResult {
 #[tokio::test]
 async fn default_nodes_publish_dialable_interface_addresses() -> TestResult {
     timeout(Duration::from_secs(30), async {
-        let mut server = Node::start(Identity::generate(), NodeConfig::default()).await?;
+        let mut server = Node::start(Identity::generate(), NodeConfig::new(protocol::Namespace::jlucraft())).await?;
         let address = server.addresses().into_iter().find(|address| {
             address.iter().any(|part| {
                 matches!(part, node::AddressProtocol::Ip4(ip) if !ip.is_loopback() && !ip.is_unspecified())
@@ -74,7 +74,7 @@ async fn default_nodes_publish_dialable_interface_addresses() -> TestResult {
             server.shutdown().await?;
             return Err("default node has no interface address for remote peers".into());
         };
-        let client = Node::start(Identity::generate(), NodeConfig::default()).await?;
+        let client = Node::start(Identity::generate(), NodeConfig::new(protocol::Namespace::jlucraft())).await?;
         client.dial(address).await?;
         transfer(&client, &mut server).await?;
         client.shutdown().await?;
@@ -92,7 +92,7 @@ async fn short_lived_terminals_release_their_peer_connections() -> TestResult {
             Identity::generate(),
             NodeConfig {
                 listen: vec!["/ip4/127.0.0.1/udp/0/quic-v1".parse()?],
-                ..NodeConfig::default()
+                ..NodeConfig::new(protocol::Namespace::jlucraft())
             },
         )
         .await?;
@@ -108,7 +108,9 @@ async fn short_lived_terminals_release_their_peer_connections() -> TestResult {
                     .build()
                     .map_err(|error| Error::Network(error.to_string()))?;
                 runtime.block_on(async move {
-                    let client = Node::start(identity, NodeConfig::default()).await?;
+                    let client =
+                        Node::start(identity, NodeConfig::new(protocol::Namespace::jlucraft()))
+                            .await?;
                     client.dial(address).await?;
                     client.list_services(peer).await?;
                     client.shutdown().await
@@ -126,8 +128,16 @@ async fn short_lived_terminals_release_their_peer_connections() -> TestResult {
 #[tokio::test]
 async fn direct_quic_directory_stream_and_half_close() -> TestResult {
     timeout(Duration::from_secs(30), async {
-        let mut server = Node::start(Identity::generate(), NodeConfig::default()).await?;
-        let client = Node::start(Identity::generate(), NodeConfig::default()).await?;
+        let mut server = Node::start(
+            Identity::generate(),
+            NodeConfig::new(protocol::Namespace::jlucraft()),
+        )
+        .await?;
+        let client = Node::start(
+            Identity::generate(),
+            NodeConfig::new(protocol::Namespace::jlucraft()),
+        )
+        .await?;
         client.dial(server.addresses()[0].clone()).await?;
         transfer(&client, &mut server).await?;
         client.shutdown().await?;
@@ -205,8 +215,16 @@ async fn relay_only_route_preserves_end_to_end_identity_and_stream() -> TestResu
 #[tokio::test]
 async fn wrong_target_identity_and_default_deny_fail_closed() -> TestResult {
     timeout(Duration::from_secs(30), async {
-        let server = Node::start(Identity::generate(), NodeConfig::default()).await?;
-        let client = Node::start(Identity::generate(), NodeConfig::default()).await?;
+        let server = Node::start(
+            Identity::generate(),
+            NodeConfig::new(protocol::Namespace::jlucraft()),
+        )
+        .await?;
+        let client = Node::start(
+            Identity::generate(),
+            NodeConfig::new(protocol::Namespace::jlucraft()),
+        )
+        .await?;
         let mut wrong = server.addresses()[0].clone();
         wrong.pop();
         wrong.push(node::AddressProtocol::P2p(Identity::generate().peer_id()));

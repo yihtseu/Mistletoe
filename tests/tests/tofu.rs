@@ -14,7 +14,7 @@ use tokio::sync::Mutex;
 async fn identity_genesis_discovery_round_trips_and_bypasses_the_stale_view_gate() {
     let roots: Vec<_> = (0..3).map(|_| Identity::generate()).collect();
     let genesis = TrustGenesis {
-        federation: "test-federation".into(),
+        namespace: protocol::Namespace::jlucraft(),
         quorum: 2,
         founders: roots
             .iter()
@@ -28,16 +28,25 @@ async fn identity_genesis_discovery_round_trips_and_bypasses_the_stale_view_gate
     };
     let pin = TrustState::genesis_digest(&genesis).unwrap();
     let dir = tempfile::tempdir().unwrap();
-    let log = TrustLog::open(&dir.path().join("identity.jsonl"), &genesis, &pin).unwrap();
+    let log = TrustLog::open_with_namespace(
+        &dir.path().join("identity.jsonl"),
+        &genesis,
+        &pin,
+        protocol::Namespace::jlucraft(),
+    )
+    .unwrap();
     let checkpoint: TrustCheckpoint = log.state().checkpoint().clone();
     // A read-only replica that never reached the authenticated head serves discovery but not reads.
     let view = log.view(Duration::from_secs(60)).unwrap();
     assert!(view.state().is_err());
     let log = Arc::new(Mutex::new(log));
     let server = Arc::new(
-        Node::start(Identity::generate(), NodeConfig::default())
-            .await
-            .unwrap(),
+        Node::start(
+            Identity::generate(),
+            NodeConfig::new(protocol::Namespace::jlucraft()),
+        )
+        .await
+        .unwrap(),
     );
     let task = tokio::spawn({
         let server = server.clone();
@@ -45,9 +54,12 @@ async fn identity_genesis_discovery_round_trips_and_bypasses_the_stale_view_gate
         async move { authority::trust::serve_with_view(&server, log, false, view).await }
     });
     tokio::task::yield_now().await;
-    let client = Node::start(Identity::generate(), NodeConfig::default())
-        .await
-        .unwrap();
+    let client = Node::start(
+        Identity::generate(),
+        NodeConfig::new(protocol::Namespace::jlucraft()),
+    )
+    .await
+    .unwrap();
     let peer = server.peer_id().to_string();
     let address = format!("{}/p2p/{}", server.addresses()[0], peer);
     let (found, found_pin) = client::trust::fetch_identity_genesis(&client, &address, &peer)
@@ -89,9 +101,18 @@ async fn business_genesis_discovery_round_trips_and_rejects_binding_mismatch() {
     let expected_pin = digest(&serde_json::to_vec(&expected).unwrap());
     let dir = tempfile::tempdir().unwrap();
     let business = Arc::new(Mutex::new(
-        Journal::open(dir.path().join("journal"), expected.clone()).unwrap(),
+        Journal::open_with_namespace(
+            dir.path().join("journal"),
+            expected.clone(),
+            protocol::Namespace::jlucraft(),
+        )
+        .unwrap(),
     ));
-    let server = Arc::new(Node::start(admin, NodeConfig::default()).await.unwrap());
+    let server = Arc::new(
+        Node::start(admin, NodeConfig::new(protocol::Namespace::jlucraft()))
+            .await
+            .unwrap(),
+    );
     let task = tokio::spawn({
         let server = server.clone();
         let business = business.clone();
@@ -101,9 +122,12 @@ async fn business_genesis_discovery_round_trips_and_rejects_binding_mismatch() {
         }
     });
     tokio::task::yield_now().await;
-    let client = Node::start(Identity::generate(), NodeConfig::default())
-        .await
-        .unwrap();
+    let client = Node::start(
+        Identity::generate(),
+        NodeConfig::new(protocol::Namespace::jlucraft()),
+    )
+    .await
+    .unwrap();
     let peer = server.peer_id().to_string();
     let address = format!("{}/p2p/{}", server.addresses()[0], peer);
     let (found, pin) = client::trust::fetch_business_genesis::<EmptyDomain>(
@@ -138,16 +162,20 @@ async fn business_genesis_discovery_round_trips_and_rejects_binding_mismatch() {
         ..identities.binding.clone()
     };
     let bad = Arc::new(Mutex::new(
-        Journal::open(
+        Journal::open_with_namespace(
             dir.path().join("journal-mismatched"),
             State::<EmptyDomain>::new(bad_binding).unwrap(),
+            protocol::Namespace::jlucraft(),
         )
         .unwrap(),
     ));
     let server = Arc::new(
-        Node::start(Identity::generate(), NodeConfig::default())
-            .await
-            .unwrap(),
+        Node::start(
+            Identity::generate(),
+            NodeConfig::new(protocol::Namespace::jlucraft()),
+        )
+        .await
+        .unwrap(),
     );
     let task = tokio::spawn({
         let server = server.clone();

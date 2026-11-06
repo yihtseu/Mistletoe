@@ -190,13 +190,13 @@ fn decoded(envelope: &McpEnvelope) -> Result<(PublicKey, PeerId, Vec<u8>)> {
 }
 
 /// Exact signing payload: domain followed by claims in schema field order.
-pub fn signing_bytes(claims: &McpClaims) -> Result<Vec<u8>> {
-    signing_bytes_with_namespace(claims, &protocol::Namespace::default())
-}
 pub fn signing_bytes_with_namespace(
     claims: &McpClaims,
     namespace: &protocol::Namespace,
 ) -> Result<Vec<u8>> {
+    namespace
+        .validate()
+        .map_err(|_| Error::Format("invalid protocol namespace"))?;
     Ok([
         namespace.mcp_envelope_domain().as_slice(),
         json(claims)?.as_slice(),
@@ -205,9 +205,6 @@ pub fn signing_bytes_with_namespace(
 }
 
 /// Signs the supplied claims unchanged; requires that they identify this Ed25519 key.
-pub fn sign(claims: McpClaims, identity: &Identity) -> Result<McpEnvelope> {
-    sign_with_namespace(claims, identity, &protocol::Namespace::default())
-}
 pub fn sign_with_namespace(
     claims: McpClaims,
     identity: &Identity,
@@ -229,9 +226,6 @@ pub fn sign_with_namespace(
     Ok(envelope)
 }
 
-pub fn verify(envelope: &McpEnvelope, now_ms: u64, expected: &Expected<'_>) -> Result<Verified> {
-    verify_with_namespace(envelope, now_ms, expected, &protocol::Namespace::default())
-}
 pub fn verify_with_namespace(
     envelope: &McpEnvelope,
     now_ms: u64,

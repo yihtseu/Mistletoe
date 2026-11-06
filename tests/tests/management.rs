@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 fn genesis(key: &Identity) -> TrustGenesis {
     serde_json::from_value(
         management::build_genesis(
-            "test".into(),
+            protocol::Namespace::jlucraft(),
             vec![FounderInput {
                 member: "chair".into(),
                 club: "school".into(),
@@ -133,7 +133,7 @@ fn founder_exports_require_matching_public_identities_and_real_majority() {
     let mut public = PublicIdentity::from_identity(&key);
     public.peer = Identity::generate().peer_id().to_string();
     assert!(public.validate().is_err());
-    assert!(management::build_genesis("test".into(), vec![], 0).is_err());
+    assert!(management::build_genesis(protocol::Namespace::jlucraft(), vec![], 0).is_err());
     let value = management::review_genesis(genesis(&key)).unwrap();
     assert!(value.get("genesis_hash").and_then(Value::as_str).is_some());
 }
@@ -182,7 +182,7 @@ fn build_genesis_accepts_hex_encoded_founder_identities() {
     });
     for identity in [imported, serde_json::from_value(legacy).unwrap()] {
         let value = management::build_genesis(
-            "test".into(),
+            protocol::Namespace::jlucraft(),
             vec![FounderInput {
                 member: "chair".into(),
                 club: "school".into(),
@@ -201,7 +201,7 @@ fn offline_co_signing_requires_the_pinned_genesis_and_valid_prior_signatures() {
     let genesis = genesis(&key);
     let pin = client::trust::TrustState::genesis_digest(&genesis).unwrap();
     let config = client::trust::Config {
-        namespace: Default::default(),
+        namespace: protocol::Namespace::jlucraft(),
         genesis: genesis.clone(),
         genesis_hash: pin.clone(),
         log: "private-cache".into(),
@@ -274,7 +274,7 @@ async fn local_inspection_verifies_cached_history_without_contacting_a_source() 
     let pin = client::trust::TrustState::genesis_digest(&genesis).unwrap();
     let dir = tempfile::tempdir().unwrap();
     let config = client::trust::Config {
-        namespace: Default::default(),
+        namespace: protocol::Namespace::jlucraft(),
         genesis,
         genesis_hash: pin.clone(),
         log: dir.path().join("history.jsonl"),

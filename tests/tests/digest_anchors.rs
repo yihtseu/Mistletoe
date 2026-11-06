@@ -14,14 +14,19 @@ fn journal_locks_replays_and_rejects_tampering_and_unauthorized_anchors() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("business");
     let genesis = ids.genesis::<EmptyDomain>();
-    let mut journal = Journal::open(&path, genesis.clone()).unwrap();
-    assert!(Journal::open(&path, genesis.clone()).is_err());
+    let mut journal =
+        Journal::open_with_namespace(&path, genesis.clone(), protocol::Namespace::jlucraft())
+            .unwrap();
+    assert!(
+        Journal::open_with_namespace(&path, genesis.clone(), protocol::Namespace::jlucraft())
+            .is_err()
+    );
     let action = Action::AnchorDigest {
         id: "report".into(),
         digest: "a".repeat(64),
     };
     assert!(ids.run(&mut journal, &user, 1, action.clone()).is_err());
-    let command = SignedCommand::sign(
+    let command = SignedCommand::sign_with_namespace(
         &admin,
         TrustedCommand {
             genesis: journal.genesis_hash().into(),
@@ -33,6 +38,7 @@ fn journal_locks_replays_and_rejects_tampering_and_unauthorized_anchors() {
                 action: action.clone(),
             },
         },
+        &protocol::Namespace::jlucraft(),
     )
     .unwrap();
     let history = ids.log.history_since(None).unwrap();
@@ -46,14 +52,16 @@ fn journal_locks_replays_and_rejects_tampering_and_unauthorized_anchors() {
     assert!(ids.run(&mut journal, &admin, 2, action).is_err());
     let expected = journal.state().clone();
     drop(journal);
-    let reopened = Journal::open(&path, genesis.clone()).unwrap();
+    let reopened =
+        Journal::open_with_namespace(&path, genesis.clone(), protocol::Namespace::jlucraft())
+            .unwrap();
     assert_eq!(reopened.state(), &expected);
     drop(reopened);
     let mut bytes: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     bytes[0]["state_hash"] = "0".repeat(64).into();
     std::fs::write(&path, serde_json::to_vec(&bytes).unwrap()).unwrap();
-    assert!(Journal::open(path, genesis).is_err());
+    assert!(Journal::open_with_namespace(path, genesis, protocol::Namespace::jlucraft()).is_err());
 }
 #[test]
 fn business_schema_contains_only_service_actions_and_requires_identity_binding() {

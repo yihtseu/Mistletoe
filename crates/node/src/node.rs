@@ -73,10 +73,10 @@ pub struct NodeConfig {
     pub session_policy: Option<SessionPolicy>,
 }
 
-impl Default for NodeConfig {
-    fn default() -> Self {
+impl NodeConfig {
+    pub fn new(namespace: Namespace) -> Self {
         Self {
-            namespace: Namespace::default(),
+            namespace,
             listen: vec![
                 Multiaddr::empty()
                     .with(libp2p::multiaddr::Protocol::Ip4(
@@ -1092,7 +1092,7 @@ mod session_policy_tests {
         async fn new(any: bool) -> Self {
             let key = Identity::generate();
             let genesis = TrustGenesis {
-                federation: "session-policy-test".into(),
+                namespace: protocol::Namespace::jlucraft(),
                 quorum: 1,
                 founders: vec![TrustFounder {
                     member: "member".into(),
@@ -1104,10 +1104,11 @@ mod session_policy_tests {
                 std::env::temp_dir().join(format!("union-session-policy-{}", ServiceId::new())),
             );
             std::fs::create_dir(&directory.0).unwrap();
-            let log = TrustLog::open(
+            let log = TrustLog::open_with_namespace(
                 &directory.0.join("identity.jsonl"),
                 &genesis,
                 &TrustState::genesis_digest(&genesis).unwrap(),
+                protocol::Namespace::jlucraft(),
             )
             .unwrap();
             log.mark_current().unwrap();
@@ -1155,7 +1156,8 @@ mod session_policy_tests {
 
         fn append(&mut self, action: TrustAction) {
             let mut record = self.log.state().draft(action);
-            trust::sign(&mut record, &self.key).unwrap();
+            trust::sign_with_namespace(&mut record, &self.key, &protocol::Namespace::jlucraft())
+                .unwrap();
             self.log.append(record).unwrap();
         }
 
@@ -1215,7 +1217,8 @@ mod session_policy_tests {
                     fixture.profile("0123456789abcdef0123456789abcdef");
                 }
                 let mut generic = fixture.guard(None);
-                let mut game = fixture.guard(NodeConfig::default().session_policy);
+                let mut game =
+                    fixture.guard(NodeConfig::new(protocol::Namespace::jlucraft()).session_policy);
                 active(&mut generic);
                 active(&mut game);
 
@@ -1260,8 +1263,9 @@ mod session_policy_tests {
             evidence: "manual".into(),
             verifier: None,
         });
-        trust::sign(&mut record, &fixture.key).unwrap();
-        trust::sign(&mut record, &other).unwrap();
+        trust::sign_with_namespace(&mut record, &fixture.key, &protocol::Namespace::jlucraft())
+            .unwrap();
+        trust::sign_with_namespace(&mut record, &other, &protocol::Namespace::jlucraft()).unwrap();
         fixture.log.append(record).unwrap();
         // Generic authorization still permits the caller, but the injected binding changes.
         let services = fixture.catalog.read().await;

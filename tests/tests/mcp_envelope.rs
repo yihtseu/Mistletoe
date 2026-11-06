@@ -77,23 +77,30 @@ fn mcp_envelope_offline_vector() {
         CANONICAL_CLAIMS.as_bytes()
     );
     assert_eq!(
-        mcp::signing_bytes(&claims).unwrap(),
+        mcp::signing_bytes_with_namespace(&claims, &protocol::Namespace::jlucraft()).unwrap(),
         [
             b"jlucraft/mcp/envelope/1\0".as_slice(),
             CANONICAL_CLAIMS.as_bytes()
         ]
         .concat()
     );
-    let envelope = mcp::sign(claims.clone(), &identity).unwrap();
+    let envelope =
+        mcp::sign_with_namespace(claims.clone(), &identity, &protocol::Namespace::jlucraft())
+            .unwrap();
     assert_eq!(envelope.signature, SIGNATURE);
     let header = mcp::encode_header(&envelope).unwrap();
     assert!(!header.contains(['=', '+', '/']));
     assert_eq!(mcp::decode_header(&header).unwrap(), envelope);
     let cache = ReplayCache::default();
     assert_eq!(
-        mcp::verify(&envelope, NOW, &expected(&request, &cache))
-            .unwrap()
-            .claims(),
+        mcp::verify_with_namespace(
+            &envelope,
+            NOW,
+            &expected(&request, &cache),
+            &protocol::Namespace::jlucraft()
+        )
+        .unwrap()
+        .claims(),
         &claims
     );
 }
@@ -101,7 +108,8 @@ fn mcp_envelope_offline_vector() {
 #[test]
 fn mcp_envelope_tampering_every_claim_and_signature() {
     let (identity, request, claims) = fixture();
-    let envelope = mcp::sign(claims, &identity).unwrap();
+    let envelope =
+        mcp::sign_with_namespace(claims, &identity, &protocol::Namespace::jlucraft()).unwrap();
     let other = identity::Keypair::ed25519_from_bytes([42; 32]).unwrap();
     let mut changes = Vec::new();
     let mut changed = envelope.clone();
@@ -134,12 +142,23 @@ fn mcp_envelope_tampering_every_claim_and_signature() {
     let cache = ReplayCache::default();
     for (changed, error) in changes {
         assert_eq!(
-            mcp::verify(&changed, NOW, &expected(&request, &cache)),
+            mcp::verify_with_namespace(
+                &changed,
+                NOW,
+                &expected(&request, &cache),
+                &protocol::Namespace::jlucraft()
+            ),
             Err(error)
         );
     }
     // None of the rejected envelopes claimed the valid nonce.
-    mcp::verify(&envelope, NOW, &expected(&request, &cache)).unwrap();
+    mcp::verify_with_namespace(
+        &envelope,
+        NOW,
+        &expected(&request, &cache),
+        &protocol::Namespace::jlucraft(),
+    )
+    .unwrap();
 }
 
 #[test]
@@ -174,21 +193,28 @@ fn mcp_envelope_time_limits_and_inclusive_boundaries() {
         let mut claims = claims.clone();
         claims.iat_ms = iat_ms;
         claims.exp_ms = exp_ms;
-        let envelope = mcp::sign(claims, &identity).unwrap();
+        let envelope =
+            mcp::sign_with_namespace(claims, &identity, &protocol::Namespace::jlucraft()).unwrap();
         let cache = ReplayCache::default();
-        let result = mcp::verify(&envelope, now_ms, &expected(&request, &cache));
+        let result = mcp::verify_with_namespace(
+            &envelope,
+            now_ms,
+            &expected(&request, &cache),
+            &protocol::Namespace::jlucraft(),
+        );
         if valid {
             result.unwrap();
         } else {
             assert!(matches!(result, Err(Error::Time(_))), "{result:?}");
         }
     }
-    let envelope = mcp::sign(claims, &identity).unwrap();
+    let envelope =
+        mcp::sign_with_namespace(claims, &identity, &protocol::Namespace::jlucraft()).unwrap();
     let cache = ReplayCache::default();
     let mut context = expected(&request, &cache);
     context.allowed_drift_ms = REPLAY_RETENTION_MS + 1;
     assert!(matches!(
-        mcp::verify(&envelope, NOW, &context),
+        mcp::verify_with_namespace(&envelope, NOW, &context, &protocol::Namespace::jlucraft()),
         Err(Error::Time(_))
     ));
 }
@@ -200,16 +226,27 @@ fn mcp_envelope_all_four_audience_mismatches() {
     for field in ["gateway", "peer", "service", "tool"] {
         let mut changed = serde_json::to_value(&claims).unwrap();
         changed["aud"][field] = json!("wrong");
-        let envelope = mcp::sign(serde_json::from_value(changed).unwrap(), &identity).unwrap();
+        let envelope = mcp::sign_with_namespace(
+            serde_json::from_value(changed).unwrap(),
+            &identity,
+            &protocol::Namespace::jlucraft(),
+        )
+        .unwrap();
         assert_eq!(
-            mcp::verify(&envelope, NOW, &expected(&request, &cache)),
+            mcp::verify_with_namespace(
+                &envelope,
+                NOW,
+                &expected(&request, &cache),
+                &protocol::Namespace::jlucraft()
+            ),
             Err(Error::Audience(field))
         );
     }
-    mcp::verify(
-        &mcp::sign(claims, &identity).unwrap(),
+    mcp::verify_with_namespace(
+        &mcp::sign_with_namespace(claims, &identity, &protocol::Namespace::jlucraft()).unwrap(),
         NOW,
         &expected(&request, &cache),
+        &protocol::Namespace::jlucraft(),
     )
     .unwrap();
 }
@@ -217,15 +254,27 @@ fn mcp_envelope_all_four_audience_mismatches() {
 #[test]
 fn mcp_envelope_digest_mismatch_does_not_reserve_nonce() {
     let (identity, mut request, claims) = fixture();
-    let envelope = mcp::sign(claims, &identity).unwrap();
+    let envelope =
+        mcp::sign_with_namespace(claims, &identity, &protocol::Namespace::jlucraft()).unwrap();
     let cache = ReplayCache::default();
     request["params"]["arguments"]["a"] = json!("changed");
     assert_eq!(
-        mcp::verify(&envelope, NOW, &expected(&request, &cache)),
+        mcp::verify_with_namespace(
+            &envelope,
+            NOW,
+            &expected(&request, &cache),
+            &protocol::Namespace::jlucraft()
+        ),
         Err(Error::Digest)
     );
     request["params"]["arguments"]["a"] = json!("吉林大学");
-    mcp::verify(&envelope, NOW, &expected(&request, &cache)).unwrap();
+    mcp::verify_with_namespace(
+        &envelope,
+        NOW,
+        &expected(&request, &cache),
+        &protocol::Namespace::jlucraft(),
+    )
+    .unwrap();
 }
 
 #[test]
@@ -290,20 +339,34 @@ fn mcp_envelope_omitted_and_empty_arguments_have_distinct_commitments() {
     );
     for (request, other) in [(&omitted, &empty), (&empty, &omitted)] {
         claims.digest = mcp::request_digest(request).unwrap();
-        let envelope = mcp::sign(claims.clone(), &identity).unwrap();
+        let envelope =
+            mcp::sign_with_namespace(claims.clone(), &identity, &protocol::Namespace::jlucraft())
+                .unwrap();
         let cache = ReplayCache::default();
         assert_eq!(
-            mcp::verify(&envelope, NOW, &expected(other, &cache)),
+            mcp::verify_with_namespace(
+                &envelope,
+                NOW,
+                &expected(other, &cache),
+                &protocol::Namespace::jlucraft()
+            ),
             Err(Error::Digest)
         );
-        mcp::verify(&envelope, NOW, &expected(request, &cache)).unwrap();
+        mcp::verify_with_namespace(
+            &envelope,
+            NOW,
+            &expected(request, &cache),
+            &protocol::Namespace::jlucraft(),
+        )
+        .unwrap();
     }
 }
 
 #[test]
 fn mcp_envelope_header_bounds_and_strict_decoding() {
     let (identity, _, claims) = fixture();
-    let envelope = mcp::sign(claims, &identity).unwrap();
+    let envelope =
+        mcp::sign_with_namespace(claims, &identity, &protocol::Namespace::jlucraft()).unwrap();
     for header in [
         String::new(),
         "!".into(),
@@ -344,7 +407,9 @@ fn mcp_envelope_header_bounds_and_strict_decoding() {
 #[test]
 fn mcp_envelope_format_and_signing_identity_errors() {
     let (identity, request, claims) = fixture();
-    let envelope = mcp::sign(claims.clone(), &identity).unwrap();
+    let envelope =
+        mcp::sign_with_namespace(claims.clone(), &identity, &protocol::Namespace::jlucraft())
+            .unwrap();
     let cache = ReplayCache::default();
     for (field, value) in [
         ("public_key", "!"),
@@ -361,15 +426,30 @@ fn mcp_envelope_format_and_signing_identity_errors() {
         }
         let malformed = serde_json::from_value(value_json).unwrap();
         assert!(matches!(
-            mcp::verify(&malformed, NOW, &expected(&request, &cache)),
+            mcp::verify_with_namespace(
+                &malformed,
+                NOW,
+                &expected(&request, &cache),
+                &protocol::Namespace::jlucraft()
+            ),
             Err(Error::Format(_))
         ));
     }
     assert_eq!(
-        mcp::sign(claims, &self::identity([99; 32])),
+        mcp::sign_with_namespace(
+            claims,
+            &self::identity([99; 32]),
+            &protocol::Namespace::jlucraft()
+        ),
         Err(Error::SignerMismatch)
     );
-    mcp::verify(&envelope, NOW, &expected(&request, &cache)).unwrap();
+    mcp::verify_with_namespace(
+        &envelope,
+        NOW,
+        &expected(&request, &cache),
+        &protocol::Namespace::jlucraft(),
+    )
+    .unwrap();
 }
 
 #[test]
@@ -379,29 +459,47 @@ fn mcp_envelope_validation_order() {
     claims.exp_ms = claims.iat_ms + MAX_LIFETIME_MS;
     claims.aud.gateway = "wrong".into();
     claims.digest = "0".repeat(64);
-    let mut envelope = mcp::sign(claims, &identity).unwrap();
+    let mut envelope =
+        mcp::sign_with_namespace(claims, &identity, &protocol::Namespace::jlucraft()).unwrap();
     let cache = ReplayCache::new(0);
     let context = expected(&request, &cache);
     envelope.signature = Base::Base64Pad.encode([0; 64]);
-    assert_eq!(mcp::verify(&envelope, NOW, &context), Err(Error::Signature));
-    envelope = mcp::sign(envelope.claims, &identity).unwrap();
+    assert_eq!(
+        mcp::verify_with_namespace(&envelope, NOW, &context, &protocol::Namespace::jlucraft()),
+        Err(Error::Signature)
+    );
+    envelope =
+        mcp::sign_with_namespace(envelope.claims, &identity, &protocol::Namespace::jlucraft())
+            .unwrap();
     assert!(matches!(
-        mcp::verify(&envelope, NOW, &context),
+        mcp::verify_with_namespace(&envelope, NOW, &context, &protocol::Namespace::jlucraft()),
         Err(Error::Time(_))
     ));
     envelope.claims.iat_ms = NOW;
     envelope.claims.exp_ms = NOW + MAX_LIFETIME_MS;
-    envelope = mcp::sign(envelope.claims, &identity).unwrap();
+    envelope =
+        mcp::sign_with_namespace(envelope.claims, &identity, &protocol::Namespace::jlucraft())
+            .unwrap();
     assert_eq!(
-        mcp::verify(&envelope, NOW, &context),
+        mcp::verify_with_namespace(&envelope, NOW, &context, &protocol::Namespace::jlucraft()),
         Err(Error::Audience("gateway"))
     );
     envelope.claims.aud.gateway = "gateway-1".into();
-    envelope = mcp::sign(envelope.claims, &identity).unwrap();
-    assert_eq!(mcp::verify(&envelope, NOW, &context), Err(Error::Digest));
+    envelope =
+        mcp::sign_with_namespace(envelope.claims, &identity, &protocol::Namespace::jlucraft())
+            .unwrap();
+    assert_eq!(
+        mcp::verify_with_namespace(&envelope, NOW, &context, &protocol::Namespace::jlucraft()),
+        Err(Error::Digest)
+    );
     envelope.claims.digest = DIGEST.into();
-    envelope = mcp::sign(envelope.claims, &identity).unwrap();
-    assert_eq!(mcp::verify(&envelope, NOW, &context), Err(Error::CacheFull));
+    envelope =
+        mcp::sign_with_namespace(envelope.claims, &identity, &protocol::Namespace::jlucraft())
+            .unwrap();
+    assert_eq!(
+        mcp::verify_with_namespace(&envelope, NOW, &context, &protocol::Namespace::jlucraft()),
+        Err(Error::CacheFull)
+    );
 }
 
 #[test]
@@ -484,7 +582,9 @@ fn mcp_envelope_default_cache_capacity_is_65536() {
 #[test]
 fn mcp_envelope_64_concurrent_requests_accept_exactly_one() {
     let (identity, request, claims) = fixture();
-    let envelope = Arc::new(mcp::sign(claims, &identity).unwrap());
+    let envelope = Arc::new(
+        mcp::sign_with_namespace(claims, &identity, &protocol::Namespace::jlucraft()).unwrap(),
+    );
     let request = Arc::new(request);
     let cache = Arc::new(ReplayCache::default());
     let barrier = Arc::new(Barrier::new(64));
@@ -498,7 +598,12 @@ fn mcp_envelope_64_concurrent_requests_accept_exactly_one() {
             );
             std::thread::spawn(move || {
                 barrier.wait();
-                mcp::verify(&envelope, NOW, &expected(&request, &cache))
+                mcp::verify_with_namespace(
+                    &envelope,
+                    NOW,
+                    &expected(&request, &cache),
+                    &protocol::Namespace::jlucraft(),
+                )
             })
         })
         .collect();
@@ -519,15 +624,24 @@ fn mcp_envelope_64_concurrent_requests_accept_exactly_one() {
 #[test]
 fn mcp_envelope_verify_replay_and_cache_full() {
     let (identity, request, claims) = fixture();
-    let envelope: McpEnvelope = mcp::sign(claims, &identity).unwrap();
+    let envelope: McpEnvelope =
+        mcp::sign_with_namespace(claims, &identity, &protocol::Namespace::jlucraft()).unwrap();
     let cache = ReplayCache::new(1);
     let context = expected(&request, &cache);
-    mcp::verify(&envelope, NOW, &context).unwrap();
-    assert_eq!(mcp::verify(&envelope, NOW, &context), Err(Error::Replay));
+    mcp::verify_with_namespace(&envelope, NOW, &context, &protocol::Namespace::jlucraft()).unwrap();
+    assert_eq!(
+        mcp::verify_with_namespace(&envelope, NOW, &context, &protocol::Namespace::jlucraft()),
+        Err(Error::Replay)
+    );
     let mut other = envelope.claims;
     other.nonce = "other".into();
     assert_eq!(
-        mcp::verify(&mcp::sign(other, &identity).unwrap(), NOW, &context),
+        mcp::verify_with_namespace(
+            &mcp::sign_with_namespace(other, &identity, &protocol::Namespace::jlucraft()).unwrap(),
+            NOW,
+            &context,
+            &protocol::Namespace::jlucraft()
+        ),
         Err(Error::CacheFull)
     );
 }

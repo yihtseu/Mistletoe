@@ -12,9 +12,11 @@ async fn snapshots_replay_complete_signed_history_and_reject_modified_state_or_m
     let genesis = ids.genesis::<EmptyDomain>();
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("raft");
-    let mut store = Store::open(&path, genesis.clone()).unwrap();
+    let mut store =
+        Store::open_with_namespace(&path, genesis.clone(), protocol::Namespace::jlucraft())
+            .unwrap();
     let cluster = store.cluster_id().await;
-    let command = SignedCommand::sign(
+    let command = SignedCommand::sign_with_namespace(
         &key,
         TrustedCommand {
             genesis: cluster.clone(),
@@ -29,6 +31,7 @@ async fn snapshots_replay_complete_signed_history_and_reject_modified_state_or_m
                 },
             },
         },
+        &protocol::Namespace::jlucraft(),
     )
     .unwrap();
     let result = store
@@ -45,7 +48,12 @@ async fn snapshots_replay_complete_signed_history_and_reject_modified_state_or_m
         .unwrap();
     assert!(result[0].error.is_none());
     let snapshot = store.build_snapshot().await.unwrap();
-    let mut replica = Store::open(&dir.path().join("replica"), genesis.clone()).unwrap();
+    let mut replica = Store::open_with_namespace(
+        &dir.path().join("replica"),
+        genesis.clone(),
+        protocol::Namespace::jlucraft(),
+    )
+    .unwrap();
     replica
         .install_snapshot(&snapshot.meta, snapshot.snapshot)
         .await
@@ -66,14 +74,16 @@ async fn snapshots_replay_complete_signed_history_and_reject_modified_state_or_m
     );
     let expected = store.state().await;
     drop(store);
-    let reopened = Store::open(&path, genesis.clone()).unwrap();
+    let reopened =
+        Store::open_with_namespace(&path, genesis.clone(), protocol::Namespace::jlucraft())
+            .unwrap();
     assert_eq!(reopened.state().await, expected);
     drop(reopened);
     let mut disk: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     disk["machine"].as_object_mut().unwrap().remove("audit");
     std::fs::write(&path, serde_json::to_vec(&disk).unwrap()).unwrap();
-    assert!(Store::open(&path, genesis).is_err());
+    assert!(Store::open_with_namespace(&path, genesis, protocol::Namespace::jlucraft()).is_err());
 }
 
 #[test]
