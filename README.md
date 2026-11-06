@@ -286,7 +286,14 @@ also invalidates it. No background task renews authorization freshness.
 `config.namespace` and `config.session_policy` override their network equivalents.
 The session policy is an optional `Arc<dyn Fn(&TrustState, &str) -> Option<String>
 + Send + Sync>` and can capture application configuration. Its default is `None`.
-The lower-level `NodeConfig` keeps its existing game profile policy by default.
+`NodeConfig::new(namespace)` also defaults to `session_policy: None`. Hosts must
+select any extension policy; the library does not bind sessions to
+game profiles by default. To retain game profile binding and close sessions when
+the profile changes, set `session_policy: Some(Arc::new(game_profile_session))`
+on `NodeConfig`, or on the assembly `Config` when using `Federation`. The public
+`game_profile_session` function is available from both `node` and `federation`.
+Live trust, membership, device revocation, and freshness checks still apply
+without an extension policy.
 `config.access` defaults to `AccessPolicy::Deny` for `publish_service` business
 hooks; raw authority protocols apply their own checks. `Services` controls
 identity, governance, and event serving. Consensus serving is required when

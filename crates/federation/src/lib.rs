@@ -10,7 +10,7 @@ pub use identity::{
     trust::{GenesisBuilder, RecordBuilder, TrustState},
 };
 pub use journal::{journal::Journal, trust::TrustView};
-pub use node::{AccessPolicy, NodeConfig, SessionPolicy};
+pub use node::{AccessPolicy, NodeConfig, SessionPolicy, game_profile_session};
 pub use protocol::{Error, Namespace, Result, TrustGenesis};
 pub use state::{Domain, EmptyDomain};
 use tokio::{

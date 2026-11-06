@@ -22,7 +22,7 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 const COMMAND_CAPACITY: usize = 64;
 
 /// Projects a game extension binding without making it a transport requirement.
-fn game_profile_session(state: &identity::trust::TrustState, member: &str) -> Option<String> {
+pub fn game_profile_session(state: &identity::trust::TrustState, member: &str) -> Option<String> {
     state.profile(member).map(str::to_owned)
 }
 
@@ -69,8 +69,8 @@ pub struct NodeConfig {
     pub bootstrap: Vec<Multiaddr>,
     /// Optional extension binding for trusted sessions. A change in its return value
     /// closes the session; `None` disables extension checks, retaining live trust checks.
-    /// Defaults to the game profile binding for compatibility. This does not change
-    /// the legacy game extension fields included in admission claims.
+    /// Defaults to `None`; hosts can select `game_profile_session`.
+    /// This does not change the legacy game extension fields included in admission claims.
     pub session_policy: Option<SessionPolicy>,
 }
 
@@ -113,7 +113,7 @@ impl NodeConfig {
             discovery_server: false,
             lan_discovery: false,
             bootstrap: Vec::new(),
-            session_policy: Some(Arc::new(game_profile_session)),
+            session_policy: None,
         }
     }
 }
@@ -1233,17 +1233,30 @@ mod session_policy_tests {
         assert!(!guard.allowed.load(Ordering::Relaxed));
     }
 
+    #[test]
+    fn new_node_config_has_no_session_policy() {
+        assert!(
+            NodeConfig::new(protocol::Namespace::jlucraft())
+                .session_policy
+                .is_none()
+        );
+    }
+
     #[tokio::test]
-    async fn optional_profile_policy_preserves_generic_sessions_and_default_profile_revocation() {
+    async fn optional_profile_policy_preserves_generic_sessions_and_explicit_profile_revocation() {
         for any in [false, true] {
             for initially_bound in [false, true] {
                 let mut fixture = Fixture::new(any).await;
                 if initially_bound {
                     fixture.profile("0123456789abcdef0123456789abcdef");
                 }
-                let mut generic = fixture.guard(None);
-                let mut game =
+                let mut generic =
                     fixture.guard(NodeConfig::new(protocol::Namespace::jlucraft()).session_policy);
+                let game_config = NodeConfig {
+                    session_policy: Some(Arc::new(game_profile_session)),
+                    ..NodeConfig::new(protocol::Namespace::jlucraft())
+                };
+                let mut game = fixture.guard(game_config.session_policy);
                 active(&mut generic);
                 active(&mut game);
 
