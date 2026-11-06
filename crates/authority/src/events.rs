@@ -19,7 +19,7 @@ pub async fn subscribe(
     node: &Node,
     peer: PeerId,
     after_revision: u64,
-    protocol: &'static str,
+    protocol: &str,
 ) -> Result<crate::Stream> {
     let mut stream = node.open_protocol(peer, protocol).await?;
     write_frame(
@@ -44,7 +44,7 @@ pub async fn next(stream: &mut crate::Stream) -> Result<Event> {
 pub async fn serve_authority<D: Domain>(
     node: Arc<Node>,
     authority: crate::authority::Authority<D>,
-    protocol: &'static str,
+    protocol: &str,
 ) -> Result<()> {
     let mut incoming = node.accept_protocol(protocol)?;
     let capacity = Arc::new(Semaphore::new(128));

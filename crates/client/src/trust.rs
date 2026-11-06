@@ -15,12 +15,12 @@ pub async fn execute<D: Domain>(
     identity: &Identity,
     log: &TrustLog,
     action: Action<D>,
-    protocol: &'static str,
+    protocol: &str,
 ) -> Result<journal::Response<D>> {
     let snapshot = journal::request::<D>(node, peer, genesis, Request::Snapshot, protocol).await?;
     let state = snapshot.state.ok_or(crate::Error::Denied)?;
     let proof = snapshot.proof.ok_or(crate::Error::Denied)?;
-    let command = SignedCommand::sign(
+    let command = SignedCommand::sign_with_namespace(
         identity,
         TrustedCommand {
             genesis: genesis.into(),
@@ -32,6 +32,7 @@ pub async fn execute<D: Domain>(
                 action,
             },
         },
+        node.namespace(),
     )?;
     let mut response = journal::request(
         node,
@@ -53,6 +54,8 @@ pub async fn execute<D: Domain>(
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
+    #[serde(default, skip_serializing_if = "protocol::Namespace::is_default")]
+    pub namespace: protocol::Namespace,
     pub genesis: TrustGenesis,
     pub genesis_hash: String,
     #[serde(default)]
@@ -62,7 +65,12 @@ pub struct Config {
 }
 impl Config {
     pub fn open(&self) -> Result<TrustLog> {
-        TrustLog::open(&self.log, &self.genesis, &self.genesis_hash)
+        TrustLog::open_with_namespace(
+            &self.log,
+            &self.genesis,
+            &self.genesis_hash,
+            self.namespace.clone(),
+        )
     }
     pub async fn synchronize(&self, node: &Node, log: &tokio::sync::Mutex<TrustLog>) -> Result<()> {
         let (address, peer) = crate::endpoint(&self.address, &self.peer)?;
@@ -112,7 +120,14 @@ pub async fn execute_identity(identity: Identity, input: Input) -> Result<serde_
         return serde_json::to_value(log.lock().await.state())
             .map_err(|e| crate::Error::Protocol(e.to_string()));
     }
-    let node = Node::start(identity.clone(), crate::NodeConfig::default()).await?;
+    let node = Node::start(
+        identity.clone(),
+        crate::NodeConfig {
+            namespace: input.config.namespace.clone(),
+            ..Default::default()
+        },
+    )
+    .await?;
     let result = async {
         input.config.synchronize(&node, &log).await?;
         match input.operation {
@@ -131,12 +146,13 @@ pub async fn execute_identity(identity: Identity, input: Input) -> Result<serde_
                 {
                     return Err(crate::Error::Denied);
                 }
-                crate::management::review_record(
+                crate::management::review_record_with_namespace(
                     &input.config.genesis,
                     &input.config.genesis_hash,
                     &record,
+                    node.namespace(),
                 )?;
-                sign(&mut record, &identity)?;
+                identity::trust::sign_with_namespace(&mut record, &identity, node.namespace())?;
                 serde_json::to_value(record).map_err(|e| crate::Error::Protocol(e.to_string()))
             }
             Operation::Submit { record } => {
@@ -171,7 +187,15 @@ pub async fn execute_identity(identity: Identity, input: Input) -> Result<serde_
 
 /// Offline audit only: this proves a prefix, never that no later revocation exists.
 pub fn review(genesis: TrustGenesis, pinned: &str, records: &[TrustRecord]) -> Result<TrustState> {
-    let mut state = TrustState::new(&genesis, pinned)?;
+    review_with_namespace(genesis, pinned, records, &protocol::Namespace::default())
+}
+pub fn review_with_namespace(
+    genesis: TrustGenesis,
+    pinned: &str,
+    records: &[TrustRecord],
+    namespace: &protocol::Namespace,
+) -> Result<TrustState> {
+    let mut state = TrustState::new_with_namespace(&genesis, pinned, namespace.clone())?;
     for record in records {
         state.apply(record)?;
     }
@@ -214,7 +238,7 @@ pub async fn fetch_business_genesis<D: Domain>(
     address: &str,
     peer: &str,
     identity_pin: &str,
-    protocol: &'static str,
+    protocol: &str,
 ) -> Result<(state::State<D>, String)> {
     let (address, peer) = parse_authority(address, peer)?;
     node.dial(address).await?;
@@ -241,12 +265,35 @@ pub async fn history_since(
     genesis_hash: &str,
     checkpoint: Option<&TrustCheckpoint>,
 ) -> Result<(journal::TrustHistory, TrustCheckpoint)> {
-    history_since_with(genesis_hash, checkpoint, |query| request(node, peer, query)).await
+    history_since_with_namespace(genesis_hash, checkpoint, node.namespace(), |query| {
+        request(node, peer, query)
+    })
+    .await
 }
 
+#[cfg(test)]
 async fn history_since_with<F, Fut>(
     genesis_hash: &str,
     checkpoint: Option<&TrustCheckpoint>,
+    fetch: F,
+) -> Result<(journal::TrustHistory, TrustCheckpoint)>
+where
+    F: FnMut(TrustRequest) -> Fut,
+    Fut: std::future::Future<Output = Result<TrustResponse>>,
+{
+    history_since_with_namespace(
+        genesis_hash,
+        checkpoint,
+        &protocol::Namespace::default(),
+        fetch,
+    )
+    .await
+}
+
+async fn history_since_with_namespace<F, Fut>(
+    genesis_hash: &str,
+    checkpoint: Option<&TrustCheckpoint>,
+    namespace: &protocol::Namespace,
     mut fetch: F,
 ) -> Result<(journal::TrustHistory, TrustCheckpoint)>
 where
@@ -256,7 +303,7 @@ where
     let response = fetch(TrustRequest::Genesis).await?;
     let mut observed = response.checkpoint;
     let genesis = unwrap_genesis(response.error, response.genesis)?;
-    let mut state = TrustState::new(&genesis, genesis_hash)?;
+    let mut state = TrustState::new_with_namespace(&genesis, genesis_hash, namespace.clone())?;
     let anchor = checkpoint
         .cloned()
         .unwrap_or_else(|| state.checkpoint().clone());

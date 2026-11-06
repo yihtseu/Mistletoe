@@ -340,21 +340,35 @@ pub fn review_genesis(genesis: TrustGenesis) -> Result<Value> {
     Ok(json!({"genesis":genesis,"genesis_hash":hash}))
 }
 pub fn review_config(config: &Config) -> Result<Value> {
-    TrustState::new(&config.genesis, &config.genesis_hash)?;
+    TrustState::new_with_namespace(
+        &config.genesis,
+        &config.genesis_hash,
+        config.namespace.clone(),
+    )?;
     crate::endpoint(&config.address, &config.peer)?;
     // Never share another terminal's private filesystem/cache path.
-    Ok(
-        json!({"genesis":config.genesis,"genesis_hash":config.genesis_hash,"address":config.address,"peer":config.peer}),
-    )
+    let mut reviewed = json!({"genesis":config.genesis,"genesis_hash":config.genesis_hash,"address":config.address,"peer":config.peer});
+    if !config.namespace.is_default() {
+        reviewed["namespace"] = serde_json::to_value(&config.namespace).map_err(Error::protocol)?;
+    }
+    Ok(reviewed)
 }
 pub fn review_record(genesis: &TrustGenesis, pin: &str, record: &TrustRecord) -> Result<Value> {
-    TrustState::new(genesis, pin)?;
+    review_record_with_namespace(genesis, pin, record, &protocol::Namespace::default())
+}
+pub fn review_record_with_namespace(
+    genesis: &TrustGenesis,
+    pin: &str,
+    record: &TrustRecord,
+    namespace: &protocol::Namespace,
+) -> Result<Value> {
+    TrustState::new_with_namespace(genesis, pin, namespace.clone())?;
     if record.genesis != pin || record.federation != genesis.federation || record.sequence == 0 {
         return Err(Error::Denied);
     }
     crate::protocol::validate_digest(&record.previous)?;
     if !record.signatures.is_empty() {
-        identity::trust::verify_signatures(record)?;
+        identity::trust::verify_signatures_with_namespace(record, namespace)?;
     }
     serde_json::to_value(record).map_err(Error::protocol)
 }
@@ -363,8 +377,13 @@ pub fn sign_offline(
     config: &Config,
     mut record: TrustRecord,
 ) -> Result<Value> {
-    review_record(&config.genesis, &config.genesis_hash, &record)?;
-    crate::trust::sign(&mut record, identity)?;
+    review_record_with_namespace(
+        &config.genesis,
+        &config.genesis_hash,
+        &record,
+        &config.namespace,
+    )?;
+    identity::trust::sign_with_namespace(&mut record, identity, &config.namespace)?;
     serde_json::to_value(record).map_err(Error::protocol)
 }
 

@@ -18,7 +18,7 @@ pub enum Authority<D: Domain> {
     Replicated(Arc<crate::consensus::Cluster<D>>),
 }
 impl<D: Domain> Authority<D> {
-    pub async fn serve(self, node: Arc<crate::Node>, protocol: &'static str) -> Result<()> {
+    pub async fn serve(self, node: Arc<crate::Node>, protocol: &str) -> Result<()> {
         match self {
             Self::Local { journal, view, .. } => {
                 crate::journal::serve(&node, journal, view, protocol).await
@@ -95,7 +95,7 @@ impl<D: Domain> Authority<D> {
                 let log = log.lock().await;
                 let current = view.state()?;
                 let now = now_ms()?;
-                let command = SignedCommand::sign(
+                let command = SignedCommand::sign_with_namespace(
                     identity,
                     crate::journal::TrustedCommand {
                         genesis: journal.genesis_hash().into(),
@@ -107,6 +107,7 @@ impl<D: Domain> Authority<D> {
                             action,
                         },
                     },
+                    journal.namespace(),
                 )?;
                 let history = log.history_since(journal.identity_checkpoint())?;
                 journal.execute(command, history, &current, now)
@@ -120,7 +121,7 @@ impl<D: Domain> Authority<D> {
                 let (command, history) = {
                     let log = log.lock().await;
                     let current = view.state()?;
-                    let command = SignedCommand::sign(
+                    let command = SignedCommand::sign_with_namespace(
                         identity,
                         crate::journal::TrustedCommand {
                             genesis: cluster.cluster.clone(),
@@ -132,6 +133,7 @@ impl<D: Domain> Authority<D> {
                                 action,
                             },
                         },
+                        cluster.node.namespace(),
                     )?;
                     (command, log.history_since(proof.identity.as_ref())?)
                 };
@@ -143,7 +145,7 @@ impl<D: Domain> Authority<D> {
                             delegation: None,
                             request: crate::journal::Request::Execute { command, history },
                         },
-                        crate::protocol::GOVERNANCE_PROTOCOL,
+                        &cluster.node.namespace().governance_protocol(),
                     )
                     .await?;
                 match result.error {

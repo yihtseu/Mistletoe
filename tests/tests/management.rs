@@ -201,6 +201,7 @@ fn offline_co_signing_requires_the_pinned_genesis_and_valid_prior_signatures() {
     let genesis = genesis(&key);
     let pin = client::trust::TrustState::genesis_digest(&genesis).unwrap();
     let config = client::trust::Config {
+        namespace: Default::default(),
         genesis: genesis.clone(),
         genesis_hash: pin.clone(),
         log: "private-cache".into(),
@@ -273,6 +274,7 @@ async fn local_inspection_verifies_cached_history_without_contacting_a_source() 
     let pin = client::trust::TrustState::genesis_digest(&genesis).unwrap();
     let dir = tempfile::tempdir().unwrap();
     let config = client::trust::Config {
+        namespace: Default::default(),
         genesis,
         genesis_hash: pin.clone(),
         log: dir.path().join("history.jsonl"),

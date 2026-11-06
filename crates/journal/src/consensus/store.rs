@@ -42,12 +42,17 @@ fn state_hash<D: Domain>(state: &State<D>) -> crate::Result<String> {
     ))
 }
 impl<D: Domain> Machine<D> {
-    fn apply_request(&mut self, request: &super::Replicated, cluster: &str) -> crate::Result<()> {
+    fn apply_request(
+        &mut self,
+        request: &super::Replicated,
+        cluster: &str,
+        namespace: &protocol::Namespace,
+    ) -> crate::Result<()> {
         use crate::Error;
         if request.cluster != cluster {
             return Err(Error::Denied);
         }
-        let (actor, bound) = request.command.verify::<D>()?;
+        let (actor, bound) = request.command.verify_with_namespace::<D>(namespace)?;
         if bound.genesis != cluster
             || !crate::journal::valid_expiry(bound.command.expires_ms, request.time_ms)
         {
@@ -71,7 +76,11 @@ impl<D: Domain> Machine<D> {
                 return Err(Error::Denied);
             }
             history.records.extend(delta.records.clone());
-            let mut trust = identity::trust::TrustState::new(&history.genesis, &binding.genesis)?;
+            let mut trust = identity::trust::TrustState::new_with_namespace(
+                &history.genesis,
+                &binding.genesis,
+                namespace.clone(),
+            )?;
             for record in &history.records {
                 trust.apply(record)?;
             }
@@ -98,7 +107,7 @@ impl<D: Domain> Machine<D> {
         self.identity = history;
         Ok(())
     }
-    fn validate(&self, cluster: &str) -> crate::Result<()> {
+    fn validate(&self, cluster: &str, namespace: &protocol::Namespace) -> crate::Result<()> {
         let audit = &self.audit;
         if state_hash(&audit.baseline)? != cluster {
             return Err(crate::Error::Denied);
@@ -114,7 +123,7 @@ impl<D: Domain> Machine<D> {
             },
         };
         for request in &audit.records {
-            replay.apply_request(request, cluster)?;
+            replay.apply_request(request, cluster, namespace)?;
         }
         if replay.state != self.state
             || serde_json::to_vec(&replay.identity).map_err(crate::Error::protocol)?
@@ -144,6 +153,7 @@ struct Disk<D: Domain> {
 }
 #[derive(Clone)]
 pub struct Store<D: Domain> {
+    namespace: protocol::Namespace,
     inner: Arc<Mutex<Disk<D>>>,
     path: Arc<PathBuf>,
     _lock: Arc<File>,
@@ -154,6 +164,14 @@ fn io(error: impl std::error::Error + 'static) -> StorageError<u64> {
 }
 impl<D: Domain> Store<D> {
     pub fn open(path: &Path, genesis: State<D>) -> crate::Result<Self> {
+        Self::open_with_namespace(path, genesis, protocol::Namespace::default())
+    }
+    pub fn open_with_namespace(
+        path: &Path,
+        genesis: State<D>,
+        namespace: protocol::Namespace,
+    ) -> crate::Result<Self> {
+        namespace.validate()?;
         let parent = path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
@@ -203,7 +221,7 @@ impl<D: Domain> Store<D> {
                 snapshot: None,
             }
         };
-        disk.machine.validate(&hash)?;
+        disk.machine.validate(&hash, &namespace)?;
         let state_hash = crate::protocol::digest(
             &serde_json::to_vec(&disk.machine.state)
                 .map_err(|e| crate::Error::Protocol(e.to_string()))?,
@@ -214,6 +232,7 @@ impl<D: Domain> Store<D> {
             resync: true,
         });
         Ok(Self {
+            namespace,
             events,
             inner: Arc::new(Mutex::new(disk)),
             path: Arc::new(path.to_owned()),
@@ -263,7 +282,9 @@ impl<D: Domain> Store<D> {
     }
     pub async fn preflight(&self, request: &super::Replicated) -> crate::Result<()> {
         let disk = self.inner.lock().await;
-        disk.machine.clone().apply_request(request, &disk.genesis)
+        disk.machine
+            .clone()
+            .apply_request(request, &disk.genesis, &self.namespace)
     }
     pub async fn response(&self) -> crate::Result<crate::journal::Response<D>> {
         let disk = self.inner.lock().await;
@@ -273,8 +294,11 @@ impl<D: Domain> Store<D> {
             proof.head = Some(state_hash(&disk.machine.state)?);
             if let Some(history) = &disk.machine.identity {
                 let binding = &disk.machine.state.core.identity;
-                let mut trust =
-                    identity::trust::TrustState::new(&history.genesis, &binding.genesis)?;
+                let mut trust = identity::trust::TrustState::new_with_namespace(
+                    &history.genesis,
+                    &binding.genesis,
+                    self.namespace.clone(),
+                )?;
                 for record in &history.records {
                     trust.apply(record)?;
                 }
@@ -414,7 +438,9 @@ impl<D: Domain> RaftStateMachine<TypeConfig> for Store<D> {
                         d.machine.membership = StoredMembership::new(Some(entry.log_id), m)
                     }
                     EntryPayload::Normal(request) => {
-                        let result = d.machine.apply_request(&request, &d.genesis);
+                        let result = d
+                            .machine
+                            .apply_request(&request, &d.genesis, &self.namespace);
                         if let Err(e) = result {
                             error = Some(e.to_string());
                         }
@@ -447,7 +473,7 @@ impl<D: Domain> RaftStateMachine<TypeConfig> for Store<D> {
             return Err(io(std::io::Error::other("snapshot metadata mismatch")));
         }
         self.update(|d| {
-            machine.validate(&d.genesis).map_err(io)?;
+            machine.validate(&d.genesis, &self.namespace).map_err(io)?;
             if machine.applied < d.machine.applied {
                 return Err(io(crate::Error::Denied));
             }

@@ -16,6 +16,13 @@ pub struct Identities {
 }
 impl Identities {
     pub fn new(members: &[(&Identity, &str, &str)], admin: &str) -> Self {
+        Self::new_with_namespace(members, admin, Default::default())
+    }
+    pub fn new_with_namespace(
+        members: &[(&Identity, &str, &str)],
+        admin: &str,
+        namespace: authority::protocol::Namespace,
+    ) -> Self {
         let roots: BTreeMap<_, _> = members
             .iter()
             .map(|(_, _, club)| (club.to_string(), Identity::generate()))
@@ -34,7 +41,9 @@ impl Identities {
         };
         let pin = trust::TrustState::genesis_digest(&genesis).unwrap();
         let dir = tempfile::tempdir().unwrap();
-        let log = TrustLog::open(&dir.path().join("identity"), &genesis, &pin).unwrap();
+        let log =
+            TrustLog::open_with_namespace(&dir.path().join("identity"), &genesis, &pin, namespace)
+                .unwrap();
         let host = members[0].0;
         let binding = TrustBusinessBinding {
             genesis: pin,
@@ -88,7 +97,7 @@ impl Identities {
     pub fn append(&mut self, action: TrustAction, keys: &[&Identity]) {
         let mut record = self.log.state().draft(action);
         for key in keys {
-            trust::sign(&mut record, key).unwrap();
+            trust::sign_with_namespace(&mut record, key, self.log.state().namespace()).unwrap();
         }
         self.log.append(record).unwrap();
     }

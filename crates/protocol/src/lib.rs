@@ -6,6 +6,8 @@ mod error;
 pub use error::{Error, Result};
 
 pub mod ipld;
+mod namespace;
+pub use namespace::Namespace;
 
 /// Canonical standard padded base64 for JSON byte fields, without a multibase prefix.
 pub mod base64_pad {
@@ -63,6 +65,9 @@ use futures::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use prost::Message;
 use sha2::{Digest, Sha256};
 
+pub const KAD_PROTOCOL: &str = "/jlucraft/union/kad/1";
+pub const NODE_PROTOCOL: &str = "/jlucraft/union/1";
+pub const GOVERNANCE_TRUSTED_DOMAIN: &[u8] = b"jlucraft/governance/trusted/1\0";
 pub const DIRECTORY_PROTOCOL: &str = "/jlucraft/union/directory/1";
 pub const GOVERNANCE_PROTOCOL: &str = "/jlucraft/union/application/1";
 pub const EVENTS_PROTOCOL: &str = "/jlucraft/union/application-events/1";
@@ -384,6 +389,7 @@ pub struct OpsDelegation {
     pub arguments: Option<serde_json::Value>,
 }
 
+pub const MCP_ENVELOPE_HEADER: &str = "x-jlucraft-envelope";
 pub const MCP_ENVELOPE_DOMAIN: &[u8] = b"jlucraft/mcp/envelope/1\0";
 
 /// Field order is the canonical JSON order used by MCP envelope signatures.

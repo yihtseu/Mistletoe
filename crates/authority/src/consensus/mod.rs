@@ -45,7 +45,7 @@ impl<D: Domain> Cluster<D> {
             return Err(Error::Denied);
         }
         let genesis = Self::genesis(genesis, &peers)?;
-        let store = Store::open(path, genesis)?;
+        let store = Store::open_with_namespace(path, genesis, node.namespace().clone())?;
         let cluster = store.cluster_id().await;
         let config = openraft::Config {
             heartbeat_interval: 500,
@@ -96,13 +96,13 @@ impl<D: Domain> Cluster<D> {
         &self,
         peer: crate::PeerId,
         exchange: Exchange,
-        protocol: &'static str,
+        protocol: &str,
     ) -> Result<Applied> {
         let actor = self.actor(peer, &exchange, protocol).await?;
         let Request::Execute { command, history } = exchange.request else {
             return Err(Error::Denied);
         };
-        let (signer, bound) = command.verify::<D>()?;
+        let (signer, bound) = command.verify_with_namespace::<D>(self.node.namespace())?;
         if signer != actor.to_string() {
             return Err(Error::Denied);
         }
@@ -199,7 +199,7 @@ impl<D: Domain> Cluster<D> {
     pub async fn snapshot(&self, actor: crate::PeerId) -> Result<State<D>> {
         self.response(actor).await?.state.ok_or(Error::Denied)
     }
-    pub async fn serve(self: Arc<Self>, protocol: &'static str) -> Result<()> {
+    pub async fn serve(self: Arc<Self>, protocol: &str) -> Result<()> {
         tokio::select! {
             result = network::serve(self.clone(), protocol) => result,
             result = self.maintain_membership() => result,

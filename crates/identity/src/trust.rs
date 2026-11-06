@@ -1,6 +1,6 @@
 //! Replay-only identity facts. Signatures bind the federation, genesis and exact log parent.
 use crate::{Error, Identity, PeerId, PublicKey, Result};
-use protocol::{MAX_TRUST_RECORD, TRUST_SIGNING_DOMAIN, digest};
+use protocol::{MAX_TRUST_RECORD, Namespace, digest};
 pub use protocol::{
     TrustAction, TrustCheckpoint, TrustFounder, TrustGenesis, TrustRecord, TrustSignature,
 };
@@ -67,6 +67,8 @@ pub struct Succession {
 /// Construct only from a pinned genesis followed by verified records, never a remote snapshot.
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct TrustState {
+    #[serde(skip)]
+    namespace: Namespace,
     federation: String,
     checkpoint: TrustCheckpoint,
     members: BTreeMap<String, BTreeSet<String>>,
@@ -86,6 +88,14 @@ pub struct TrustState {
 }
 impl TrustState {
     pub fn new(genesis: &TrustGenesis, pinned: &str) -> Result<Self> {
+        Self::new_with_namespace(genesis, pinned, Namespace::default())
+    }
+    pub fn new_with_namespace(
+        genesis: &TrustGenesis,
+        pinned: &str,
+        namespace: Namespace,
+    ) -> Result<Self> {
+        namespace.validate()?;
         identifier(&genesis.federation)?;
         if genesis.founders.is_empty() || genesis.founders.len() > MAX_CHAIRS {
             return Err(Error::Capacity);
@@ -95,6 +105,7 @@ impl TrustState {
             return Err(Error::Denied);
         }
         let mut state = Self {
+            namespace,
             federation: genesis.federation.clone(),
             checkpoint: TrustCheckpoint {
                 genesis: hash.clone(),
@@ -133,6 +144,9 @@ impl TrustState {
         }
         validate_chairs(&state.chairs, state.quorum)?;
         Ok(state)
+    }
+    pub fn namespace(&self) -> &Namespace {
+        &self.namespace
     }
     pub fn genesis_digest(genesis: &TrustGenesis) -> Result<String> {
         Ok(digest(&json(genesis)?))
@@ -200,7 +214,7 @@ impl TrustState {
         {
             return Err(Error::Denied);
         }
-        let signers = verify_signatures(record)?;
+        let signers = verify_signatures_with_namespace(record, &self.namespace)?;
         let mut next = self.clone();
         next.transition(&record.action, &signers)?;
         next.checkpoint.sequence = record.sequence;
@@ -562,17 +576,28 @@ impl TrustState {
         Ok(())
     }
 }
-fn signing_bytes(record: &TrustRecord) -> Result<Vec<u8>> {
+fn signing_bytes(record: &TrustRecord, namespace: &Namespace) -> Result<Vec<u8>> {
     let mut unsigned = record.clone();
     unsigned.signatures.clear();
-    Ok([TRUST_SIGNING_DOMAIN, &json(&unsigned)?].concat())
+    Ok([
+        namespace.trust_signing_domain().as_slice(),
+        &json(&unsigned)?,
+    ]
+    .concat())
 }
 pub fn sign(record: &mut TrustRecord, identity: &Identity) -> Result<()> {
+    sign_with_namespace(record, identity, &Namespace::default())
+}
+pub fn sign_with_namespace(
+    record: &mut TrustRecord,
+    identity: &Identity,
+    namespace: &Namespace,
+) -> Result<()> {
     let public_key = identity.public_key().encode_protobuf();
     if record.signatures.iter().any(|s| s.public_key == public_key) {
         return Err(Error::Denied);
     }
-    let signature = identity.sign(&signing_bytes(record)?)?;
+    let signature = identity.sign(&signing_bytes(record, namespace)?)?;
     record.signatures.push(TrustSignature {
         public_key,
         signature,
@@ -583,13 +608,19 @@ pub fn sign(record: &mut TrustRecord, identity: &Identity) -> Result<()> {
     Ok(())
 }
 pub fn verify_signatures(record: &TrustRecord) -> Result<BTreeSet<String>> {
+    verify_signatures_with_namespace(record, &Namespace::default())
+}
+pub fn verify_signatures_with_namespace(
+    record: &TrustRecord,
+    namespace: &Namespace,
+) -> Result<BTreeSet<String>> {
     if record.signatures.is_empty()
         || record.signatures.len() > MAX_CHAIRS + MAX_DEVICES
         || json(record)?.len() > MAX_TRUST_RECORD
     {
         return Err(Error::Denied);
     }
-    let bytes = signing_bytes(record)?;
+    let bytes = signing_bytes(record, namespace)?;
     let mut signers = BTreeSet::new();
     let mut previous = None;
     for signature in &record.signatures {

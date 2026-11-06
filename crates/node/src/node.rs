@@ -55,6 +55,7 @@ impl Default for RelayConfig {
 
 #[derive(Clone, Debug)]
 pub struct NodeConfig {
+    pub namespace: Namespace,
     pub listen: Vec<Multiaddr>,
     /// Addresses known by the operator to be reachable. No reachability is inferred.
     pub external_addresses: Vec<Multiaddr>,
@@ -75,6 +76,7 @@ pub struct NodeConfig {
 impl Default for NodeConfig {
     fn default() -> Self {
         Self {
+            namespace: Namespace::default(),
             listen: vec![
                 Multiaddr::empty()
                     .with(libp2p::multiaddr::Protocol::Ip4(
@@ -136,6 +138,7 @@ pub struct IncomingSession {
 
 /// Running node. Dropping it stops the swarm and cancels its protocol tasks.
 pub struct Node {
+    namespace: Namespace,
     peer: PeerId,
     commands: mpsc::Sender<Command>,
     control: libp2p_stream::Control,
@@ -148,28 +151,32 @@ pub struct Node {
 
 impl Node {
     /// Application protocols must authenticate/authorize every operation themselves.
-    pub fn accept_protocol(
-        &self,
-        protocol: &'static str,
-    ) -> Result<libp2p_stream::IncomingStreams> {
+    pub fn accept_protocol(&self, protocol: &str) -> Result<libp2p_stream::IncomingStreams> {
         self.control
             .clone()
-            .accept(StreamProtocol::new(protocol))
+            .accept(
+                StreamProtocol::try_from_owned(self.namespace.resolve_protocol(protocol))
+                    .map_err(network)?,
+            )
             .map_err(network)
     }
 
-    pub async fn open_protocol(&self, peer: PeerId, protocol: &'static str) -> Result<Stream> {
+    pub async fn open_protocol(&self, peer: PeerId, protocol: &str) -> Result<Stream> {
         timeout(
             REQUEST_TIMEOUT,
-            self.control
-                .clone()
-                .open_stream(peer, StreamProtocol::new(protocol)),
+            self.control.clone().open_stream(
+                peer,
+                StreamProtocol::try_from_owned(self.namespace.resolve_protocol(protocol))
+                    .map_err(network)?,
+            ),
         )
         .await
         .map_err(|_| Error::Timeout)?
         .map_err(network)
     }
     pub async fn start(identity: Identity, config: NodeConfig) -> Result<Self> {
+        config.namespace.validate()?;
+        let namespace = config.namespace.clone();
         if config.listen.is_empty() || config.max_sessions == 0 || config.max_sessions > 4096 {
             return Err(Error::Protocol(
                 "listen address required; max_sessions must be 1..=4096".into(),
@@ -198,7 +205,9 @@ impl Node {
                 ));
             }
         }
-        let mut kad_config = kad::Config::new(StreamProtocol::new("/jlucraft/union/kad/1"));
+        let mut kad_config = kad::Config::new(
+            StreamProtocol::try_from_owned(namespace.kad_protocol()).map_err(network)?,
+        );
         kad_config.set_query_timeout(Duration::from_secs(10));
         kad_config.set_provider_record_ttl(Some(Duration::from_secs(600)));
         kad_config.set_provider_publication_interval(Some(Duration::from_secs(120)));
@@ -232,7 +241,7 @@ impl Node {
                 mdns: mdns.into(),
                 autonat: autonat::Behaviour::new(peer, autonat::Config::default()),
                 identify: identify::Behaviour::new(identify::Config::new(
-                    "/jlucraft/union/1".into(),
+                    namespace.node_protocol(),
                     key.public(),
                 )),
                 ping: ping::Behaviour::default(),
@@ -276,10 +285,12 @@ impl Node {
         }
         let mut control = swarm.behaviour().streams.new_control();
         let directories = control
-            .accept(StreamProtocol::new(DIRECTORY_PROTOCOL))
+            .accept(
+                StreamProtocol::try_from_owned(namespace.directory_protocol()).map_err(network)?,
+            )
             .map_err(network)?;
         let sessions = control
-            .accept(StreamProtocol::new(SESSION_PROTOCOL))
+            .accept(StreamProtocol::try_from_owned(namespace.session_protocol()).map_err(network)?)
             .map_err(network)?;
         let (commands, rx) = mpsc::channel(COMMAND_CAPACITY);
         let (addresses_tx, addresses) = watch::channel(Vec::new());
@@ -298,8 +309,10 @@ impl Node {
             config.bootstrap,
             changes,
             config.session_policy,
+            namespace.clone(),
         ));
         let mut node = Self {
+            namespace,
             peer,
             commands,
             control,
@@ -318,6 +331,10 @@ impl Node {
         .await
         .map_err(|_| Error::Timeout)??;
         Ok(node)
+    }
+
+    pub fn namespace(&self) -> &Namespace {
+        &self.namespace
     }
 
     pub fn peer_id(&self) -> PeerId {
@@ -339,7 +356,8 @@ impl Node {
             .ok_or_else(|| Error::Protocol("incoming receiver already taken".into()))
     }
 
-    pub async fn publish(&self, service: Service) -> Result<()> {
+    pub async fn publish(&self, mut service: Service) -> Result<()> {
+        service.protocol = self.namespace.resolve_protocol(&service.protocol);
         service.validate()?;
         let mut catalog = self.catalog.write().await;
         if !catalog.contains_key(&service.id) && catalog.len() >= MAX_SERVICES {
@@ -369,7 +387,10 @@ impl Node {
     pub async fn discover(&self, service: ServiceId) -> Result<Vec<PeerId>> {
         let (tx, rx) = oneshot::channel();
         self.commands
-            .send(Command::Discover(provider_key(service), tx))
+            .send(Command::Discover(
+                provider_key(&self.namespace, service),
+                tx,
+            ))
             .await
             .map_err(|_| Error::Stopped)?;
         timeout(REQUEST_TIMEOUT, rx)
@@ -414,12 +435,16 @@ impl Node {
 
     /// Discover protocol providers as untrusted hints, then query each host directory.
     pub async fn discover_protocol(&self, protocol: &str) -> Result<Vec<PeerId>> {
-        if protocol::validate_identifier(protocol).is_err() || !protocol.is_ascii() {
+        let protocol = self.namespace.resolve_protocol(protocol);
+        if protocol::validate_identifier(&protocol).is_err() || !protocol.is_ascii() {
             return Err(Error::Protocol("invalid discovery protocol".into()));
         }
         let (tx, rx) = oneshot::channel();
         self.commands
-            .send(Command::Discover(protocol_key(protocol), tx))
+            .send(Command::Discover(
+                protocol_key(&self.namespace, &protocol),
+                tx,
+            ))
             .await
             .map_err(|_| Error::Stopped)?;
         timeout(REQUEST_TIMEOUT, rx)
@@ -469,7 +494,7 @@ impl Node {
             let mut stream = self
                 .control
                 .clone()
-                .open_stream(peer, StreamProtocol::new(DIRECTORY_PROTOCOL))
+                .open_stream(peer, StreamProtocol::try_from_owned(self.namespace.directory_protocol()).map_err(network)?)
                 .await
                 .map_err(network)?;
             write_frame(&mut stream, &DirectoryRequest {}).await?;
@@ -509,7 +534,11 @@ impl Node {
             let mut stream = self
                 .control
                 .clone()
-                .open_stream(peer, StreamProtocol::new(SESSION_PROTOCOL))
+                .open_stream(
+                    peer,
+                    StreamProtocol::try_from_owned(self.namespace.session_protocol())
+                        .map_err(network)?,
+                )
                 .await
                 .map_err(network)?;
             write_frame(
@@ -586,6 +615,7 @@ async fn run(
     bootstrap: Vec<Multiaddr>,
     policy_changes: watch::Receiver<()>,
     session_policy: Option<SessionPolicy>,
+    namespace: Namespace,
 ) {
     let local = *swarm.local_peer_id();
     let permits = Arc::new(Semaphore::new(max_sessions));
@@ -597,6 +627,7 @@ async fn run(
     let mut advertised: HashMap<ServiceId, String> = HashMap::new();
     let mut lan_peers: std::collections::BTreeMap<PeerId, Vec<Multiaddr>> =
         std::collections::BTreeMap::new();
+    let mut compatible_peers = HashSet::new();
     let mut maintenance = tokio::time::interval(Duration::from_secs(30));
     loop {
         tokio::select! {
@@ -633,19 +664,19 @@ async fn run(
                     let result = if let Some(protocol) = protocol {
                         if let Some(old) = advertised.insert(service, protocol.clone())
                             && old != protocol && !advertised.values().any(|p| p == &old) {
-                            swarm.behaviour_mut().kad.stop_providing(&protocol_key(&old));
+                            swarm.behaviour_mut().kad.stop_providing(&protocol_key(&namespace, &old));
                         }
-                        swarm.behaviour_mut().kad.start_providing(provider_key(service))
-                            .and_then(|_| swarm.behaviour_mut().kad.start_providing(protocol_key(&protocol)))
+                        swarm.behaviour_mut().kad.start_providing(provider_key(&namespace, service))
+                            .and_then(|_| swarm.behaviour_mut().kad.start_providing(protocol_key(&namespace, &protocol)))
                             .map(|_| ()).map_err(network)
                     } else { Err(Error::NotFound) };
                     let _=response.send(result);
                 }
                 Some(Command::Withdraw(service))=>{
-                    swarm.behaviour_mut().kad.stop_providing(&provider_key(service));
+                    swarm.behaviour_mut().kad.stop_providing(&provider_key(&namespace, service));
                     if let Some(protocol) = advertised.remove(&service)
                         && !advertised.values().any(|p| p == &protocol) {
-                        swarm.behaviour_mut().kad.stop_providing(&protocol_key(&protocol));
+                        swarm.behaviour_mut().kad.stop_providing(&protocol_key(&namespace, &protocol));
                     }
                 }
                 Some(Command::Discover(service,response))=>{
@@ -654,8 +685,8 @@ async fn run(
                     let query=swarm.behaviour_mut().kad.get_providers(service);
                     queries.insert(query,(response,HashSet::new()));
                 }
-                Some(Command::Peers(response)) => { let _ = response.send(lan_peers.keys().copied().collect()); }
-                Some(Command::PeerAddresses(peer, response)) => { let mut all = lan_peers.get(&peer).cloned().unwrap_or_default(); all.sort_by_key(|a| !reachable_hint(a)); let _ = response.send(all); }
+                Some(Command::Peers(response)) => { let _ = response.send(lan_peers.keys().filter(|p| compatible_peers.contains(*p)).copied().collect()); }
+                Some(Command::PeerAddresses(peer, response)) => { let mut all = if compatible_peers.contains(&peer) { lan_peers.get(&peer).cloned().unwrap_or_default() } else { Vec::new() }; all.sort_by_key(|a| !reachable_hint(a)); let _ = response.send(all); }
                 Some(Command::DialPeer(peer, response)) => {
                     if swarm.is_connected(&peer) { let _ = response.send(Ok(())); continue; }
                     match swarm.dial(libp2p::swarm::dial_opts::DialOpts::peer_id(peer).build()) {
@@ -740,14 +771,21 @@ async fn run(
                     tracing::debug!(%peer, %error, "connection failed");
                 }
                 SwarmEvent::Behaviour(BehaviourEvent::Identify(identify::Event::Received { peer_id, info, .. })) => {
+                    if info.protocol_version != namespace.node_protocol() {
+                        compatible_peers.remove(&peer_id);
+                        lan_peers.remove(&peer_id);
+                        swarm.behaviour_mut().kad.remove_peer(&peer_id);
+                        continue;
+                    }
+                    compatible_peers.insert(peer_id);
                     // Addresses are authenticated claims, not proof of reachability.
                     for address in info.listen_addrs.into_iter().take(16) {
                         swarm.add_peer_address(peer_id, address.clone());
-                        if info.protocols.iter().any(|p|p.as_ref()=="/jlucraft/union/kad/1") {swarm.behaviour_mut().kad.add_address(&peer_id,address);}
+                        if info.protocols.iter().any(|p|p.as_ref()==namespace.kad_protocol()) {swarm.behaviour_mut().kad.add_address(&peer_id,address);}
                     }
                 }
                 SwarmEvent::Behaviour(BehaviourEvent::Mdns(mdns::Event::Discovered(peers)))=>{
-                    for (peer,address) in peers.into_iter().take(64){swarm.behaviour_mut().kad.add_address(&peer,address.clone());swarm.add_peer_address(peer,address.clone());lan_peers.entry(peer).or_default().push(address);}
+                    for (peer,address) in peers.into_iter().take(64){swarm.add_peer_address(peer,address.clone());lan_peers.entry(peer).or_default().push(address);if !swarm.is_connected(&peer) {let _=swarm.dial(libp2p::swarm::dial_opts::DialOpts::peer_id(peer).build());}}
                 }
                 SwarmEvent::Behaviour(BehaviourEvent::Mdns(mdns::Event::Expired(peers)))=>{
                     for (peer,address) in peers{swarm.behaviour_mut().kad.remove_address(&peer,&address);if let Some(all)=lan_peers.get_mut(&peer){all.retain(|a|a!=&address);if all.is_empty(){lan_peers.remove(&peer);}}}
@@ -880,12 +918,12 @@ async fn accept_session(
     Ok(())
 }
 
-fn protocol_key(protocol: &str) -> kad::RecordKey {
-    kad::RecordKey::new(&format!("jlucraft/protocol/{protocol}"))
+fn protocol_key(namespace: &Namespace, protocol: &str) -> kad::RecordKey {
+    kad::RecordKey::new(&namespace.protocol_key(protocol))
 }
 
-fn provider_key(service: ServiceId) -> kad::RecordKey {
-    kad::RecordKey::new(&format!("jlucraft/service/{service}"))
+fn provider_key(namespace: &Namespace, service: ServiceId) -> kad::RecordKey {
+    kad::RecordKey::new(&namespace.service_key(&service.to_string()))
 }
 
 /// A session stream whose authorization remains subject to live governance and policy.

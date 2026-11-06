@@ -6,6 +6,24 @@ A library-only Cargo workspace for JLUCraft identity, protocol, governance, netw
 
 The protocol schema is defined in `crates/protocol/src/lib.rs`. Libraries live in `crates/`; cross-library acceptance inputs live in `tests/`. `events` provides office records and `client` provides general native clients. Game composition lives in the service host. Keep this checkout adjacent to its active consumers: `federated-server` and `FollyLauncher`. Retain the retired `union-manager` checkout for migration reference and source contract checks.
 
+## Protocol namespaces
+
+`protocol::Namespace` contains an organization prefix and a numeric version.
+`Namespace::default()` preserves every existing wire name, KAD key prefix, and
+signing domain, including the trailing zero byte on signature domains. The
+existing protocol constants remain the default compatibility API.
+
+Set `NodeConfig.namespace` for transport and discovery. Caller-owned nodes supply
+this namespace to requests; default protocol constants are resolved by the node.
+Client trust configuration accepts an optional `namespace` object with
+`organization` and `version`; document fetch inputs accept the same object.
+Terminal node arguments accept `--organization` and `--protocol-version`.
+Use `open_with_namespace`, `sign_with_namespace`, and `verify_with_namespace` for
+identity logs, governance journals, and offline signatures. Default entry points
+retain their original bytes. Namespace context is excluded from persisted signed
+payloads and identity state serialization. Reopen history with its original
+namespace; changing the namespace does not migrate existing signatures.
+
 ## MCP envelopes
 
 `protocol` defines `McpAudience`, `McpClaims`, and `McpEnvelope`. The opt-in

@@ -106,6 +106,14 @@ pub struct TrustLog {
 }
 impl TrustLog {
     pub fn open(path: &Path, genesis: &TrustGenesis, pinned: &str) -> Result<Self> {
+        Self::open_with_namespace(path, genesis, pinned, protocol::Namespace::default())
+    }
+    pub fn open_with_namespace(
+        path: &Path,
+        genesis: &TrustGenesis,
+        pinned: &str,
+        namespace: protocol::Namespace,
+    ) -> Result<Self> {
         let lock = OpenOptions::new()
             .create(true)
             .truncate(false)
@@ -113,7 +121,7 @@ impl TrustLog {
             .write(true)
             .open(path.with_extension("trust-lock"))?;
         lock.try_lock().map_err(Error::protocol)?;
-        let mut state = TrustState::new(genesis, pinned)?;
+        let mut state = TrustState::new_with_namespace(genesis, pinned, namespace)?;
         let file = OpenOptions::new()
             .create(true)
             .truncate(false)

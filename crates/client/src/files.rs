@@ -10,7 +10,7 @@ pub async fn push(
         .list_services(peer)
         .await?
         .into_iter()
-        .find(|r| r.protocol == protocol::APPLICATION_PUSH_PROTOCOL)
+        .find(|r| r.protocol == node.namespace().notifications_protocol())
         .ok_or(Error::NotFound)?
         .id
         .parse()

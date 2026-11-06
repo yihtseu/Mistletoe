@@ -10,6 +10,10 @@ use tokio_util::compat::FuturesAsyncReadCompatExt;
 
 #[derive(Clone, Debug, Args)]
 pub struct NodeArgs {
+    #[arg(long, default_value_t = node::protocol::Namespace::default().organization)]
+    pub organization: String,
+    #[arg(long, default_value_t = node::protocol::Namespace::default().version)]
+    pub protocol_version: u32,
     /// Persistent device key. Create it with jlucraft-agent keygen first.
     #[arg(long)]
     pub key: PathBuf,
@@ -44,6 +48,10 @@ impl NodeArgs {
         let node = Node::start(
             Identity::load(&self.key)?,
             NodeConfig {
+                namespace: node::protocol::Namespace::new(
+                    self.organization.clone(),
+                    self.protocol_version,
+                )?,
                 listen: self.listen.clone(),
                 bootstrap: self.bootstrap.clone(),
                 discovery_server: self.discovery_server || standalone_relay,

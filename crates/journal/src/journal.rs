@@ -25,7 +25,7 @@ pub(crate) fn valid_expiry(expires: u64, now: u64) -> bool {
 }
 
 pub const MAX_SNAPSHOT: usize = 8 * 1024 * 1024;
-const TRUSTED_DOMAIN: &[u8] = b"jlucraft/governance/trusted/1\0";
+pub use crate::protocol::GOVERNANCE_TRUSTED_DOMAIN as TRUSTED_DOMAIN;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(bound = "")]
@@ -54,6 +54,7 @@ struct Entry {
 }
 
 pub struct Journal<D: Domain> {
+    namespace: protocol::Namespace,
     path: PathBuf,
     _lock: File,
     entries: Vec<Entry>,
@@ -66,6 +67,14 @@ pub struct Journal<D: Domain> {
 
 impl<D: Domain> Journal<D> {
     pub fn open(path: impl AsRef<Path>, genesis: State<D>) -> Result<Self> {
+        Self::open_with_namespace(path, genesis, protocol::Namespace::default())
+    }
+    pub fn open_with_namespace(
+        path: impl AsRef<Path>,
+        genesis: State<D>,
+        namespace: protocol::Namespace,
+    ) -> Result<Self> {
+        namespace.validate()?;
         let path = path.as_ref().to_path_buf();
         let lock = OpenOptions::new()
             .create(true)
@@ -92,8 +101,8 @@ impl<D: Domain> Journal<D> {
             }
             {
                 let history = &entry.identity;
-                advance_identity(&state, &mut trust, history)?;
-                let (actor, bound) = entry.command.verify::<D>()?;
+                advance_identity(&state, &mut trust, history, &namespace)?;
+                let (actor, bound) = entry.command.verify_with_namespace::<D>(&namespace)?;
                 let identity = trust.as_ref().ok_or(Error::Denied)?;
                 if bound.genesis != genesis_hash
                     || bound.previous != previous
@@ -124,6 +133,7 @@ impl<D: Domain> Journal<D> {
             resync: true,
         });
         Ok(Self {
+            namespace,
             trust,
             events,
             path,
@@ -133,6 +143,9 @@ impl<D: Domain> Journal<D> {
             state,
             genesis_hash,
         })
+    }
+    pub fn namespace(&self) -> &protocol::Namespace {
+        &self.namespace
     }
     pub fn watch(&self) -> tokio::sync::watch::Receiver<crate::events::Event> {
         self.events.subscribe()
@@ -307,8 +320,16 @@ pub struct TrustedCommand<D: Domain> {
 }
 impl SignedCommand {
     pub fn sign<D: Domain>(identity: &Identity, command: TrustedCommand<D>) -> Result<Self> {
+        Self::sign_with_namespace(identity, command, &protocol::Namespace::default())
+    }
+    pub fn sign_with_namespace<D: Domain>(
+        identity: &Identity,
+        command: TrustedCommand<D>,
+        namespace: &protocol::Namespace,
+    ) -> Result<Self> {
         let payload = serde_json::to_vec(&command).map_err(Error::protocol)?;
-        let signature = identity.sign(&[TRUSTED_DOMAIN, &payload].concat())?;
+        let signature = identity
+            .sign(&[namespace.governance_trusted_domain().as_slice(), &payload].concat())?;
         Ok(Self {
             payload,
             signature,
@@ -316,12 +337,25 @@ impl SignedCommand {
         })
     }
     pub fn verify<D: Domain>(&self) -> Result<(String, TrustedCommand<D>)> {
+        self.verify_with_namespace(&protocol::Namespace::default())
+    }
+    pub fn verify_with_namespace<D: Domain>(
+        &self,
+        namespace: &protocol::Namespace,
+    ) -> Result<(String, TrustedCommand<D>)> {
         if self.payload.len() > crate::protocol::MAX_FRAME {
             return Err(Error::Capacity);
         }
         let key = identity::PublicKey::try_decode_protobuf(&self.public_key)
             .map_err(|_| Error::Denied)?;
-        if !key.verify(&[TRUSTED_DOMAIN, &self.payload].concat(), &self.signature) {
+        if !key.verify(
+            &[
+                namespace.governance_trusted_domain().as_slice(),
+                &self.payload,
+            ]
+            .concat(),
+            &self.signature,
+        ) {
             return Err(Error::Denied);
         }
         Ok((
@@ -334,9 +368,14 @@ fn advance_identity<D: Domain>(
     state: &State<D>,
     trust: &mut Option<identity::trust::TrustState>,
     history: &TrustHistory,
+    namespace: &protocol::Namespace,
 ) -> Result<()> {
     let binding = &state.core.identity;
-    let genesis = identity::trust::TrustState::new(&history.genesis, &binding.genesis)?;
+    let genesis = identity::trust::TrustState::new_with_namespace(
+        &history.genesis,
+        &binding.genesis,
+        namespace.clone(),
+    )?;
     let current = trust.get_or_insert(genesis);
     for record in &history.records {
         current.apply(record)?;
@@ -372,7 +411,7 @@ impl<D: Domain> Journal<D> {
         current: &identity::trust::TrustState,
         now: u64,
     ) -> Result<()> {
-        let (actor, bound) = command.verify::<D>()?;
+        let (actor, bound) = command.verify_with_namespace::<D>(&self.namespace)?;
         if bound.genesis != self.genesis_hash || !valid_expiry(bound.command.expires_ms, now) {
             return Err(Error::Denied);
         }
@@ -380,7 +419,7 @@ impl<D: Domain> Journal<D> {
             return Err(Error::Conflict);
         }
         let mut trust = self.trust.clone();
-        advance_identity(&self.state, &mut trust, &history)?;
+        advance_identity(&self.state, &mut trust, &history, &self.namespace)?;
         let trust = trust.ok_or(Error::Denied)?;
         if trust.checkpoint() != current.checkpoint() || bound.identity != *trust.checkpoint() {
             return Err(Error::Denied);

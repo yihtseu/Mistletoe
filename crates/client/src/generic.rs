@@ -17,12 +17,19 @@ pub struct Input<D: Domain> {
 pub async fn execute<D: Domain>(
     identity: Identity,
     input: Input<D>,
-    protocol: &'static str,
+    protocol: &str,
 ) -> Result<journal::Response<D>> {
     let (address, peer) = crate::endpoint(&input.address, &input.peer)?;
     {
         let config = input.identity;
-        let node = Node::start(identity.clone(), NodeConfig::default()).await?;
+        let node = Node::start(
+            identity.clone(),
+            NodeConfig {
+                namespace: config.namespace.clone(),
+                ..Default::default()
+            },
+        )
+        .await?;
         let result = async {
             let log = tokio::sync::Mutex::new(config.open()?);
             config.synchronize(&node, &log).await?;

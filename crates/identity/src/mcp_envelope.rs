@@ -191,11 +191,28 @@ fn decoded(envelope: &McpEnvelope) -> Result<(PublicKey, PeerId, Vec<u8>)> {
 
 /// Exact signing payload: domain followed by claims in schema field order.
 pub fn signing_bytes(claims: &McpClaims) -> Result<Vec<u8>> {
-    Ok([MCP_ENVELOPE_DOMAIN, json(claims)?.as_slice()].concat())
+    signing_bytes_with_namespace(claims, &protocol::Namespace::default())
+}
+pub fn signing_bytes_with_namespace(
+    claims: &McpClaims,
+    namespace: &protocol::Namespace,
+) -> Result<Vec<u8>> {
+    Ok([
+        namespace.mcp_envelope_domain().as_slice(),
+        json(claims)?.as_slice(),
+    ]
+    .concat())
 }
 
 /// Signs the supplied claims unchanged; requires that they identify this Ed25519 key.
 pub fn sign(claims: McpClaims, identity: &Identity) -> Result<McpEnvelope> {
+    sign_with_namespace(claims, identity, &protocol::Namespace::default())
+}
+pub fn sign_with_namespace(
+    claims: McpClaims,
+    identity: &Identity,
+    namespace: &protocol::Namespace,
+) -> Result<McpEnvelope> {
     let mut envelope = McpEnvelope {
         claims,
         signature: Base::Base64Pad.encode([0; ED25519_SIGNATURE_BYTES]),
@@ -206,19 +223,27 @@ pub fn sign(claims: McpClaims, identity: &Identity) -> Result<McpEnvelope> {
     }
     envelope.signature = Base::Base64Pad.encode(
         identity
-            .sign(&signing_bytes(&envelope.claims)?)
+            .sign(&signing_bytes_with_namespace(&envelope.claims, namespace)?)
             .map_err(|_| Error::Signature)?,
     );
     Ok(envelope)
 }
 
 pub fn verify(envelope: &McpEnvelope, now_ms: u64, expected: &Expected<'_>) -> Result<Verified> {
+    verify_with_namespace(envelope, now_ms, expected, &protocol::Namespace::default())
+}
+pub fn verify_with_namespace(
+    envelope: &McpEnvelope,
+    now_ms: u64,
+    expected: &Expected<'_>,
+    namespace: &protocol::Namespace,
+) -> Result<Verified> {
     let (key, signer, signature) = decoded(envelope)?;
     let c = &envelope.claims;
     if key.to_peer_id() != signer {
         return Err(Error::SignerMismatch);
     }
-    if !key.verify(&signing_bytes(c)?, &signature) {
+    if !key.verify(&signing_bytes_with_namespace(c, namespace)?, &signature) {
         return Err(Error::Signature);
     }
     if expected.allowed_drift_ms > REPLAY_RETENTION_MS {

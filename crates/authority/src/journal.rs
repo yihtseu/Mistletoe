@@ -43,7 +43,7 @@ impl Acceptance<'_> {
             )?;
             let (tool, arguments) = journal::mcp::request_tool(&exchange.request)?;
             let request = identity::mcp_envelope::canonical_request(tool, Some(&arguments));
-            let verified = identity::mcp_envelope::verify(
+            let verified = identity::mcp_envelope::verify_with_namespace(
                 envelope,
                 now,
                 &identity::mcp_envelope::Expected {
@@ -55,6 +55,7 @@ impl Acceptance<'_> {
                     request: &request,
                     replay_cache: self.replay_cache,
                 },
+                self.identity.state()?.namespace(),
             )
             .map_err(delegation_error)?;
             verified
@@ -92,7 +93,7 @@ impl Acceptance<'_> {
                 journal.snapshot()
             }
             Request::Execute { command, history } => {
-                match command.verify::<D>() {
+                match command.verify_with_namespace::<D>(journal.namespace()) {
                     Ok((signer, _)) if signer == actor.to_string() => {}
                     _ => return Err(Error::Denied),
                 }
@@ -140,7 +141,7 @@ pub async fn request<D: Domain>(
     peer: crate::PeerId,
     genesis_hash: &str,
     request: Request,
-    protocol: &'static str,
+    protocol: &str,
 ) -> Result<Response<D>> {
     request_exchange(
         node,
@@ -160,7 +161,7 @@ pub async fn request_exchange<D: Domain>(
     node: &crate::Node,
     peer: crate::PeerId,
     request: &Exchange,
-    protocol: &'static str,
+    protocol: &str,
 ) -> Result<Response<D>> {
     protocol::validate_digest(&request.genesis_hash)
         .map_err(|_| Error::protocol("a pinned lowercase genesis SHA-256 is required"))?;
@@ -176,7 +177,7 @@ pub async fn request_exchange<D: Domain>(
 pub async fn discover<D: Domain>(
     node: &crate::Node,
     peer: crate::PeerId,
-    protocol: &'static str,
+    protocol: &str,
 ) -> Result<Response<D>> {
     exchange(
         node,
@@ -195,7 +196,7 @@ async fn exchange<D: Domain>(
     node: &crate::Node,
     peer: crate::PeerId,
     exchange: &Exchange,
-    protocol: &'static str,
+    protocol: &str,
 ) -> Result<Response<D>> {
     tokio::time::timeout(std::time::Duration::from_secs(15), async {
         let mut stream = node.open_protocol(peer, protocol).await?;
@@ -224,10 +225,11 @@ pub async fn serve<D: Domain>(
     node: &crate::Node,
     journal: std::sync::Arc<tokio::sync::Mutex<Journal<D>>>,
     identity: crate::trust::TrustView,
-    protocol: &'static str,
+    protocol: &str,
 ) -> Result<()> {
     use futures::StreamExt;
-    let mut incoming = node.accept_protocol(protocol)?;
+    let protocol = node.namespace().resolve_protocol(protocol);
+    let mut incoming = node.accept_protocol(&protocol)?;
     let mut tasks = tokio::task::JoinSet::new();
     let limit = std::sync::Arc::new(tokio::sync::Semaphore::new(32));
     let replay_cache = std::sync::Arc::new(identity::mcp_envelope::ReplayCache::default());
@@ -239,6 +241,7 @@ pub async fn serve<D: Domain>(
                 let identity=identity.clone();
                 let replay_cache=replay_cache.clone();
                 let local_peer=node.peer_id();
+                let protocol=protocol.clone();
                 tasks.spawn(async move {
                     let _permit = permit;
                     let result = tokio::time::timeout(std::time::Duration::from_secs(15), async {
@@ -250,7 +253,7 @@ pub async fn serve<D: Domain>(
                         }
                         let exchange: Exchange = serde_json::from_slice(&bytes).map_err(Error::protocol)?;
                         let mut journal = journal.lock().await;
-                        let acceptance = Acceptance { peer, local_peer, identity: &identity, protocol, replay_cache: &replay_cache };
+                        let acceptance = Acceptance { peer, local_peer, identity: &identity, protocol: &protocol, replay_cache: &replay_cache };
                         let reply = match acceptance.respond(&mut journal, exchange, now_ms()?) {
                             Ok(reply) => reply,
                             Err(error) => Response::rejected(error),

@@ -1,9 +1,7 @@
 //! Identity replication verifies records, never trusts remote state snapshots.
 use crate::{Error, Node, PeerId, Result};
 pub use journal::trust::{TrustLog, TrustView};
-use protocol::{
-    self, JsonFrame, MAX_TRUST_PAGE, MAX_TRUST_RECORD, TRUST_PROTOCOL, TrustRequest, TrustResponse,
-};
+use protocol::{self, JsonFrame, MAX_TRUST_PAGE, MAX_TRUST_RECORD, TrustRequest, TrustResponse};
 use std::{sync::Arc, time::Duration};
 use tokio::sync::Mutex;
 const TIMEOUT: Duration = Duration::from_secs(15);
@@ -14,7 +12,9 @@ fn protocol_error(e: impl std::fmt::Display) -> Error {
 }
 pub async fn request(node: &Node, peer: PeerId, request: TrustRequest) -> Result<TrustResponse> {
     tokio::time::timeout(TIMEOUT, async {
-        let mut stream = node.open_protocol(peer, TRUST_PROTOCOL).await?;
+        let mut stream = node
+            .open_protocol(peer, &node.namespace().trust_protocol())
+            .await?;
         protocol::write_frame(
             &mut stream,
             &JsonFrame {
@@ -106,7 +106,7 @@ pub async fn serve_with_view(
     view: TrustView,
 ) -> Result<()> {
     use futures::{AsyncWriteExt, StreamExt};
-    let mut incoming = node.accept_protocol(TRUST_PROTOCOL)?;
+    let mut incoming = node.accept_protocol(&node.namespace().trust_protocol())?;
     let mut tasks = tokio::task::JoinSet::new();
     let permits = Arc::new(tokio::sync::Semaphore::new(32));
     loop {

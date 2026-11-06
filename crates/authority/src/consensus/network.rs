@@ -1,7 +1,6 @@
 // OpenRaft trait signatures require its concrete, unboxed error types.
 #![allow(clippy::result_large_err)]
 use super::{Cluster, Peer, TypeConfig};
-use crate::protocol::RAFT_PROTOCOL as PROTOCOL;
 use crate::{
     Error, Node, Result,
     journal::{Exchange, JsonFrame, Request, Response},
@@ -140,7 +139,11 @@ impl Connection {
                     break;
                 }
             }
-            let mut stream = self.network.node.open_protocol(peer, PROTOCOL).await?;
+            let mut stream = self
+                .network
+                .node
+                .open_protocol(peer, &self.network.node.namespace().raft_protocol())
+                .await?;
             send(
                 &mut stream,
                 &Envelope {
@@ -186,21 +189,24 @@ impl RaftNetwork<TypeConfig> for Connection {
             .await
     }
 }
-pub async fn serve<D: Domain>(cluster: Arc<Cluster<D>>, protocol: &'static str) -> Result<()> {
-    let mut rpc = cluster.node.accept_protocol(PROTOCOL)?;
-    let mut governance = cluster.node.accept_protocol(protocol)?;
+pub async fn serve<D: Domain>(cluster: Arc<Cluster<D>>, protocol: &str) -> Result<()> {
+    let protocol = cluster.node.namespace().resolve_protocol(protocol);
+    let mut rpc = cluster
+        .node
+        .accept_protocol(&cluster.node.namespace().raft_protocol())?;
+    let mut governance = cluster.node.accept_protocol(&protocol)?;
     let capacity = Arc::new(Semaphore::new(128));
     let mut tasks = JoinSet::new();
     loop {
         tokio::select! {
          Some((peer,mut stream))=rpc.next()=>{
-          let Ok(permit)=capacity.clone().try_acquire_owned()else{continue;};let cluster=cluster.clone();
+          let Ok(permit)=capacity.clone().try_acquire_owned()else{continue;};let cluster=cluster.clone();let protocol=protocol.clone();
           tasks.spawn(async move{let _permit=permit;let result=timeout(Duration::from_secs(15),async{
            let envelope:Envelope=receive(&mut stream,MAX_RPC).await?;
            if envelope.cluster!=cluster.cluster||!cluster.accepts(envelope.sender,peer).await{return Err(Error::Denied);}
            match envelope.payload{
             Rpc::Response {actor} => {let response=cluster.response(actor.parse().map_err(super::err)?).await.map_err(ForwardError::from);send(&mut stream,&response,crate::journal::MAX_SNAPSHOT).await},
-            Rpc::Execute {command,history} => {let actor=command.verify::<D>()?.0;let exchange=Exchange { genesis_hash: cluster.cluster.clone(), delegation: None, request: Request::Execute { command, history } };let response=cluster.execute(actor.parse().map_err(super::err)?,exchange,protocol).await.map_err(ForwardError::from);send(&mut stream,&response,MAX_RPC).await},
+            Rpc::Execute {command,history} => {let actor=command.verify_with_namespace::<D>(cluster.node.namespace())?.0;let exchange=Exchange { genesis_hash: cluster.cluster.clone(), delegation: None, request: Request::Execute { command, history } };let response=cluster.execute(actor.parse().map_err(super::err)?,exchange,&protocol).await.map_err(ForwardError::from);send(&mut stream,&response,MAX_RPC).await},
             Rpc::Clock { time_ms } => { let accepted=clock_matches(time_ms,crate::journal::now_ms()?); send(&mut stream,&accepted,MAX_RPC).await },
             Rpc::Read { actor } => { let response=cluster.snapshot(actor.parse().map_err(super::err)?).await.map_err(ForwardError::from); send(&mut stream,&response,crate::journal::MAX_SNAPSHOT).await },
             Rpc::Append(req)=>{if req.vote.leader_id.node_id!=envelope.sender{return Err(Error::Denied);}send(&mut stream,&cluster.raft.append_entries(req).await,MAX_RPC).await},
@@ -210,7 +216,7 @@ pub async fn serve<D: Domain>(cluster: Arc<Cluster<D>>, protocol: &'static str) 
           }).await;if !matches!(result,Ok(Ok(()))){tracing::debug!(%peer,"raft RPC rejected");}});
          }
          Some((peer,mut stream))=governance.next()=>{
-          let Ok(permit)=capacity.clone().try_acquire_owned()else{continue;};let cluster=cluster.clone();
+          let Ok(permit)=capacity.clone().try_acquire_owned()else{continue;};let cluster=cluster.clone();let protocol=protocol.clone();
           tasks.spawn(async move{let _permit=permit;let result=timeout(Duration::from_secs(30),async{
            let exchange:Exchange=receive(&mut stream,crate::journal::MAX_SNAPSHOT).await?;
            let result=async {
@@ -220,14 +226,14 @@ pub async fn serve<D: Domain>(cluster: Arc<Cluster<D>>, protocol: &'static str) 
                     Ok(Response::<D>::genesis(cluster.store.genesis().await))
                 },
                 Request::Snapshot=>{
-                    let actor=cluster.actor(peer,&exchange,protocol).await?;
+                    let actor=cluster.actor(peer,&exchange,&protocol).await?;
                     cluster.response(actor).await
                 },
                 Request::Execute{command,..}=>{
                     let command=command.clone();
-                    let applied=cluster.execute(peer,exchange,protocol).await?;
+                    let applied=cluster.execute(peer,exchange,&protocol).await?;
                     if let Some(error)=applied.error {return Err(Error::Protocol(error));}
-                    let actor=command.verify::<D>()?.0.parse().map_err(super::err)?;
+                    let actor=command.verify_with_namespace::<D>(cluster.node.namespace())?.0.parse().map_err(super::err)?;
                     cluster.response(actor).await
                 },
             }
@@ -255,7 +261,10 @@ async fn open_stream<D: Domain>(cluster: &Cluster<D>, peer: &Peer) -> Result<cra
             break;
         }
     }
-    cluster.node.open_protocol(remote, PROTOCOL).await
+    cluster
+        .node
+        .open_protocol(remote, &cluster.node.namespace().raft_protocol())
+        .await
 }
 
 pub(super) async fn forward_request<T: DeserializeOwned, D: Domain>(

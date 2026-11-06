@@ -10,7 +10,7 @@ pub async fn request_delegated<D: Domain>(
     genesis_hash: &str,
     request: Request,
     delegation: Option<McpEnvelope>,
-    protocol: &'static str,
+    protocol: &str,
 ) -> Result<Response<D>> {
     request_exchange(
         node,
