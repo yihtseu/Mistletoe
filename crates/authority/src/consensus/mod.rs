@@ -1,12 +1,18 @@
 //! Crash-fault consensus over authenticated Union streams. No HTTP control plane.
 use state::Domain;
 mod network;
-use crate::{Error, Node, Result, governance::State, journal::SignedCommand};
+use crate::{
+    Error, Node, Result,
+    governance::State,
+    journal::{Acceptance, Exchange, Request},
+};
 use std::{collections::BTreeMap, path::Path, sync::Arc};
 
 pub use journal::consensus::{Applied, Peer, Replicated, Store, TypeConfig};
 pub type Raft = openraft::Raft<TypeConfig>;
 pub struct Cluster<D: Domain> {
+    replay_cache: identity::mcp_envelope::ReplayCache,
+    submissions: tokio::sync::Mutex<()>,
     pub raft: Raft,
     pub store: Store<D>,
     pub node: Arc<Node>,
@@ -61,6 +67,8 @@ impl<D: Domain> Cluster<D> {
             .await
             .map_err(err)?;
         Ok(Arc::new(Self {
+            replay_cache: Default::default(),
+            submissions: tokio::sync::Mutex::new(()),
             raft,
             store,
             node,
@@ -86,18 +94,22 @@ impl<D: Domain> Cluster<D> {
     }
     pub async fn execute(
         &self,
-        actor: crate::PeerId,
-        command: SignedCommand,
-        history: crate::journal::TrustHistory,
+        peer: crate::PeerId,
+        exchange: Exchange,
+        protocol: &'static str,
     ) -> Result<Applied> {
-        let signer = command.verify::<D>()?.0;
+        let actor = self.actor(peer, &exchange, protocol).await?;
+        let Request::Execute { command, history } = exchange.request else {
+            return Err(Error::Denied);
+        };
+        let (signer, bound) = command.verify::<D>()?;
         if signer != actor.to_string() {
             return Err(Error::Denied);
         }
         // Every entry point, including a follower, requires a current independently verified identity view.
         let view = &self.identity.1;
         let current = view.state()?;
-        if command.verify::<D>()?.1.identity != *current.checkpoint() {
+        if bound.identity != *current.checkpoint() {
             return Err(Error::Denied);
         }
         if let Some((_, peer)) = self.remote_leader() {
@@ -108,6 +120,7 @@ impl<D: Domain> Cluster<D> {
             )
             .await;
         }
+        let _submission = self.submissions.lock().await;
         self.raft.ensure_linearizable().await.map_err(err)?;
         let now = crate::journal::now_ms()?;
         network::validate_clock(self, now).await?;
@@ -126,6 +139,30 @@ impl<D: Domain> Cluster<D> {
             .await
             .map(|r| r.data)
             .map_err(err)
+    }
+    pub(super) async fn actor(
+        &self,
+        peer: crate::PeerId,
+        exchange: &Exchange,
+        protocol: &str,
+    ) -> Result<crate::PeerId> {
+        if !matches!(exchange.request, Request::Genesis) && exchange.genesis_hash != self.cluster {
+            return Err(Error::Denied);
+        }
+        let genesis = self.store.genesis().await;
+        Acceptance {
+            peer,
+            local_peer: self.node.peer_id(),
+            identity: &self.identity.1,
+            protocol,
+            replay_cache: &self.replay_cache,
+        }
+        .actor(
+            exchange,
+            &self.cluster,
+            &genesis.core.identity,
+            crate::journal::now_ms()?,
+        )
     }
     pub async fn response(&self, actor: crate::PeerId) -> Result<crate::journal::Response<D>> {
         if let Some((_, peer)) = self.remote_leader() {

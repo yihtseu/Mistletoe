@@ -7,5 +7,6 @@ pub use state::governance;
 pub mod consensus;
 pub mod events;
 pub mod journal;
+pub mod mcp;
 
 pub mod trust;

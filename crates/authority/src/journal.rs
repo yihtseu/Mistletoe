@@ -3,6 +3,115 @@ use crate::{Error, Result};
 pub use journal::journal::*;
 use state::Domain;
 const CHUNK_SIZE: usize = crate::protocol::MAX_FRAME - 64;
+
+/// Authority-owned acceptance context. Keep its replay cache for the service lifetime.
+pub struct Acceptance<'a> {
+    pub peer: crate::PeerId,
+    pub local_peer: crate::PeerId,
+    pub identity: &'a crate::trust::TrustView,
+    pub protocol: &'a str,
+    pub replay_cache: &'a identity::mcp_envelope::ReplayCache,
+}
+
+impl Acceptance<'_> {
+    pub fn actor(
+        &self,
+        exchange: &Exchange,
+        genesis_hash: &str,
+        binding: &protocol::TrustBusinessBinding,
+        now: u64,
+    ) -> Result<crate::PeerId> {
+        if matches!(exchange.request, Request::Genesis) {
+            return if exchange.delegation.is_some() {
+                Err(Error::Denied)
+            } else {
+                Ok(self.peer)
+            };
+        }
+        if exchange.genesis_hash != genesis_hash {
+            return Err(Error::protocol("genesis mismatch"));
+        }
+        let actor = if let Some(envelope) = &exchange.delegation {
+            self.identity.authorize(
+                &self.peer.to_string(),
+                &binding.audience,
+                &binding.service,
+                &protocol::TrustRequirement {
+                    clubs: Default::default(),
+                    permission: Some("mcp_relay".into()),
+                },
+            )?;
+            let (tool, arguments) = journal::mcp::request_tool(&exchange.request)?;
+            let request = identity::mcp_envelope::canonical_request(tool, Some(&arguments));
+            let verified = identity::mcp_envelope::verify(
+                envelope,
+                now,
+                &identity::mcp_envelope::Expected {
+                    gateway: &self.peer.to_string(),
+                    peer: &self.local_peer.to_string(),
+                    service: self.protocol,
+                    tool,
+                    allowed_drift_ms: 0,
+                    request: &request,
+                    replay_cache: self.replay_cache,
+                },
+            )
+            .map_err(delegation_error)?;
+            verified
+                .claims()
+                .signer
+                .parse()
+                .map_err(|_| Error::Denied)?
+        } else {
+            self.peer
+        };
+        Ok(actor)
+    }
+
+    pub fn respond<D: Domain>(
+        &self,
+        journal: &mut Journal<D>,
+        exchange: Exchange,
+        now: u64,
+    ) -> Result<Response<D>> {
+        let actor = self.actor(
+            &exchange,
+            journal.genesis_hash(),
+            &journal.genesis().core.identity,
+            now,
+        )?;
+        match exchange.request {
+            Request::Genesis => Ok(Response::genesis(journal.genesis().clone())),
+            Request::Snapshot => {
+                if !journal
+                    .state()
+                    .can_read(&actor.to_string(), self.identity.state()?.as_ref())
+                {
+                    return Err(Error::Denied);
+                }
+                journal.snapshot()
+            }
+            Request::Execute { command, history } => {
+                match command.verify::<D>() {
+                    Ok((signer, _)) if signer == actor.to_string() => {}
+                    _ => return Err(Error::Denied),
+                }
+                journal.execute(command, history, self.identity.state()?.as_ref(), now)?;
+                journal.snapshot()
+            }
+        }
+    }
+}
+
+fn delegation_error(error: identity::mcp_envelope::Error) -> Error {
+    use identity::mcp_envelope::Error as Mcp;
+    match error {
+        Mcp::Format(_) | Mcp::Digest => Error::protocol(error),
+        Mcp::Replay => Error::Conflict,
+        Mcp::CacheFull | Mcp::CacheUnavailable => Error::Capacity,
+        Mcp::SignerMismatch | Mcp::Signature | Mcp::Time(_) | Mcp::Audience(_) => Error::Denied,
+    }
+}
 async fn send_chunked(
     stream: &mut (impl futures::AsyncWrite + Unpin),
     value: &impl serde::Serialize,
@@ -40,6 +149,7 @@ pub async fn request<D: Domain>(
         peer,
         &Exchange {
             genesis_hash: genesis_hash.into(),
+            delegation: None,
             request,
         },
         protocol,
@@ -63,6 +173,7 @@ pub async fn discover<D: Domain>(
         peer,
         &Exchange {
             genesis_hash: String::new(),
+            delegation: None,
             request: Request::Genesis,
         },
         protocol,
@@ -109,12 +220,15 @@ pub async fn serve<D: Domain>(
     let mut incoming = node.accept_protocol(protocol)?;
     let mut tasks = tokio::task::JoinSet::new();
     let limit = std::sync::Arc::new(tokio::sync::Semaphore::new(32));
+    let replay_cache = std::sync::Arc::new(identity::mcp_envelope::ReplayCache::default());
     loop {
         tokio::select! {
             Some((peer, mut stream)) = incoming.next() => {
                 let Ok(permit) = limit.clone().try_acquire_owned() else { continue; };
                 let journal = journal.clone();
                 let identity=identity.clone();
+                let replay_cache=replay_cache.clone();
+                let local_peer=node.peer_id();
                 tasks.spawn(async move {
                     let _permit = permit;
                     let result = tokio::time::timeout(std::time::Duration::from_secs(15), async {
@@ -126,24 +240,11 @@ pub async fn serve<D: Domain>(
                         }
                         let exchange: Exchange = serde_json::from_slice(&bytes).map_err(Error::protocol)?;
                         let mut journal = journal.lock().await;
-                        let actor = peer.to_string();
-                        let reply = match exchange.request {
-                            // Discovery has no pin yet; binding checks happen on the client.
-                            Request::Genesis => Response::genesis(journal.genesis().clone()),
-                            request => if exchange.genesis_hash != journal.genesis_hash() { Response::rejected(Error::Protocol("genesis mismatch".into())) } else { match request {
-                            Request::Snapshot => {
-                                let allowed=identity.state().map(|state|journal.state().can_read(&actor,&state));
-                                match allowed {Ok(true)=>journal.snapshot()?,Ok(false)=>Response::rejected(Error::Denied),Err(error)=>Response::rejected(error)}
-                            },
-                            Request::Execute {command,history} => {
-                                let result=match command.verify::<D>() {
-                                    Ok((signer,_)) if signer==actor => identity.state().and_then(|state|journal.execute(command,history,&state,now_ms()?)),
-                                    _=>Err(Error::Denied),
-                                };
-                                match result {Ok(())=>journal.snapshot()?,Err(error)=>Response::rejected(error)}
-                            },
-                            Request::Genesis => Response::rejected(Error::Denied),
-                            }}};
+                        let acceptance = Acceptance { peer, local_peer, identity: &identity, protocol, replay_cache: &replay_cache };
+                        let reply = match acceptance.respond(&mut journal, exchange, now_ms()?) {
+                            Ok(reply) => reply,
+                            Err(error) => Response::rejected(error),
+                        };
                         drop(journal);
                         send_chunked(&mut stream, &reply).await?;
                         Ok::<(),Error>(())

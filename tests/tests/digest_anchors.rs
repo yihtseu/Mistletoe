@@ -39,11 +39,10 @@ fn journal_locks_replays_and_rejects_tampering_and_unauthorized_anchors() {
     journal
         .execute(command.clone(), history.clone(), ids.log.state(), 1)
         .unwrap();
-    assert!(
-        journal
-            .execute(command, history, ids.log.state(), 2)
-            .is_err()
-    );
+    assert!(matches!(
+        journal.execute(command, history, ids.log.state(), 2),
+        Err(authority::Error::Conflict)
+    ));
     assert!(ids.run(&mut journal, &admin, 2, action).is_err());
     let expected = journal.state().clone();
     drop(journal);

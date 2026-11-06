@@ -192,6 +192,8 @@ pub enum Request {
 #[doc(hidden)]
 pub struct Exchange {
     pub genesis_hash: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delegation: Option<crate::protocol::McpEnvelope>,
     #[serde(flatten)]
     pub request: Request,
 }
@@ -370,16 +372,17 @@ impl<D: Domain> Journal<D> {
         current: &identity::trust::TrustState,
         now: u64,
     ) -> Result<()> {
+        let (actor, bound) = command.verify::<D>()?;
+        if bound.genesis != self.genesis_hash || !valid_expiry(bound.command.expires_ms, now) {
+            return Err(Error::Denied);
+        }
+        if bound.previous != self.head()? {
+            return Err(Error::Conflict);
+        }
         let mut trust = self.trust.clone();
         advance_identity(&self.state, &mut trust, &history)?;
         let trust = trust.ok_or(Error::Denied)?;
-        let (actor, bound) = command.verify::<D>()?;
-        if trust.checkpoint() != current.checkpoint()
-            || bound.identity != *trust.checkpoint()
-            || bound.genesis != self.genesis_hash
-            || bound.previous != self.head()?
-            || !valid_expiry(bound.command.expires_ms, now)
-        {
+        if trust.checkpoint() != current.checkpoint() || bound.identity != *trust.checkpoint() {
             return Err(Error::Denied);
         }
         let mut next = self.state.clone();

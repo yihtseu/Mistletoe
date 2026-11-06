@@ -33,6 +33,25 @@ strict mapping from MCP operations tools to `OpsOp`; requests without delegation
 retain their existing JSON shape. Operations audit records can carry optional
 `relay` and `nonce` fields.
 
+Governance `journal::journal::Exchange` optionally holds an `McpEnvelope` in
+`delegation`; `Request`, commands, journal entries, and signed history keep their
+existing encoding. Both authority implementations first check the genesis pin,
+require the transport peer's service-scoped `mcp_relay` permission, and verify
+the envelope against the local peer, journal protocol, transport peer, and tool.
+After digest verification and nonce insertion, the envelope signer becomes the
+actor and must match the command signer. Snapshot reads use that actor; delegated
+genesis discovery is denied. Each authority acceptance boundary owns a replay cache.
+
+`journal::mcp::tool_request` and `request_tool` share the strict mapping between
+`application_snapshot` with `{}` and `Request::Snapshot`, and between
+`application_submit` with `{"command":{"payload":"...","public_key":"...","signature":"..."}}`
+and `Request::Execute`. All three command fields use canonical standard padded
+base64. Identity history is supplied separately and is not part of the tool digest.
+Relay permission, signature, time, audience, and actor failures map to `Denied`;
+format and digest failures map to `Protocol`; nonce reuse and a changed journal
+head map to `Conflict`; a full replay cache maps to `Capacity`. A head conflict
+requires signing a new command against the current head and a new envelope nonce.
+
 ## Validation
 
 Select one validation channel for a batch and reuse successful results for unchanged inputs. Standard commands:

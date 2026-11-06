@@ -136,7 +136,15 @@ impl<D: Domain> Authority<D> {
                     (command, log.history_since(proof.identity.as_ref())?)
                 };
                 let result = cluster
-                    .execute(identity.peer_id(), command, history)
+                    .execute(
+                        identity.peer_id(),
+                        crate::journal::Exchange {
+                            genesis_hash: cluster.cluster.clone(),
+                            delegation: None,
+                            request: crate::journal::Request::Execute { command, history },
+                        },
+                        crate::protocol::GOVERNANCE_PROTOCOL,
+                    )
                     .await?;
                 match result.error {
                     Some(e) => Err(crate::Error::Protocol(e)),

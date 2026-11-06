@@ -20,6 +20,8 @@ pub enum Error {
     NotFound,
     #[error("resource limit reached")]
     Capacity,
+    #[error("request conflicts with current state; sign again against the current journal head")]
+    Conflict,
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -40,6 +42,7 @@ impl Error {
             Self::Timeout => Code::Timeout,
             Self::NotFound => Code::NotFound,
             Self::Capacity => Code::Capacity,
+            Self::Conflict => Code::Conflict,
             Self::Io(_) => Code::OperationFailed,
         };
         crate::ClientFailure {
@@ -67,5 +70,23 @@ mod tests {
         );
         let encoded = serde_json::to_value(Error::Denied.failure()).expect("serialize failure");
         assert_eq!(encoded["code"], "access_denied");
+        for (error, code) in [
+            (
+                Error::Identity(String::new()),
+                ClientErrorCode::IdentityUnavailable,
+            ),
+            (Error::Network(String::new()), ClientErrorCode::Network),
+            (Error::Stopped, ClientErrorCode::Network),
+            (Error::Timeout, ClientErrorCode::Timeout),
+            (Error::NotFound, ClientErrorCode::NotFound),
+            (Error::Capacity, ClientErrorCode::Capacity),
+            (
+                Error::Io(std::io::Error::other("test")),
+                ClientErrorCode::OperationFailed,
+            ),
+            (Error::Conflict, ClientErrorCode::Conflict),
+        ] {
+            assert_eq!(error.failure().code, code);
+        }
     }
 }

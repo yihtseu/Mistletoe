@@ -47,6 +47,15 @@ impl<D: Domain> Machine<D> {
         if request.cluster != cluster {
             return Err(Error::Denied);
         }
+        let (actor, bound) = request.command.verify::<D>()?;
+        if bound.genesis != cluster
+            || !crate::journal::valid_expiry(bound.command.expires_ms, request.time_ms)
+        {
+            return Err(Error::Denied);
+        }
+        if bound.previous != state_hash(&self.state)? {
+            return Err(Error::Conflict);
+        }
         let mut next = self.state.clone();
         let mut history = self.identity.clone();
         {
@@ -66,12 +75,7 @@ impl<D: Domain> Machine<D> {
             for record in &history.records {
                 trust.apply(record)?;
             }
-            let (actor, bound) = request.command.verify::<D>()?;
-            if bound.genesis != cluster
-                || bound.previous != state_hash(&self.state)?
-                || bound.identity != *trust.checkpoint()
-                || !crate::journal::valid_expiry(bound.command.expires_ms, request.time_ms)
-            {
+            if bound.identity != *trust.checkpoint() {
                 return Err(Error::Denied);
             }
             next.apply(

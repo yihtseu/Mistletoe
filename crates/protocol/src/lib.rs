@@ -7,6 +7,27 @@ pub use error::{Error, Result};
 
 pub mod ipld;
 
+/// Canonical standard padded base64 for JSON byte fields, without a multibase prefix.
+pub mod base64_pad {
+    use multibase::Base;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&Base::Base64Pad.encode(bytes))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        let bytes = Base::Base64Pad
+            .decode(&text)
+            .map_err(serde::de::Error::custom)?;
+        if Base::Base64Pad.encode(&bytes) != text {
+            return Err(serde::de::Error::custom("noncanonical padded base64"));
+        }
+        Ok(bytes)
+    }
+}
+
 /// Shared human-readable identifier syntax. Protocol names additionally require ASCII.
 pub fn validate_identifier(value: &str) -> crate::Result<()> {
     const MAX_IDENTIFIER_BYTES: usize = 128;
@@ -1129,6 +1150,7 @@ pub enum ClientErrorCode {
     Timeout,
     NotFound,
     Capacity,
+    Conflict,
     OperationFailed,
 }
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]

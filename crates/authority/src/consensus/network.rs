@@ -49,6 +49,20 @@ pub(super) enum Rpc {
     Vote(VoteRequest<u64>),
     Snapshot(InstallSnapshotRequest<TypeConfig>),
 }
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+enum ForwardError {
+    Classified(protocol::ClientFailure),
+    Other(String),
+}
+impl From<Error> for ForwardError {
+    fn from(error: Error) -> Self {
+        match error {
+            Error::Conflict => Self::Classified(error.failure()),
+            other => Self::Other(other.to_string()),
+        }
+    }
+}
 #[derive(Clone)]
 pub struct Network {
     pub node: Arc<Node>,
@@ -185,10 +199,10 @@ pub async fn serve<D: Domain>(cluster: Arc<Cluster<D>>, protocol: &'static str) 
            let envelope:Envelope=receive(&mut stream,MAX_RPC).await?;
            if envelope.cluster!=cluster.cluster||!cluster.accepts(envelope.sender,peer).await{return Err(Error::Denied);}
            match envelope.payload{
-            Rpc::Response {actor} => {let response=cluster.response(actor.parse().map_err(super::err)?).await.map_err(|e|e.to_string());send(&mut stream,&response,crate::journal::MAX_SNAPSHOT).await},
-            Rpc::Execute {command,history} => {let actor=command.verify::<D>()?.0;let response=cluster.execute(actor.parse().map_err(super::err)?,command,history).await.map_err(|e|e.to_string());send(&mut stream,&response,MAX_RPC).await},
+            Rpc::Response {actor} => {let response=cluster.response(actor.parse().map_err(super::err)?).await.map_err(ForwardError::from);send(&mut stream,&response,crate::journal::MAX_SNAPSHOT).await},
+            Rpc::Execute {command,history} => {let actor=command.verify::<D>()?.0;let exchange=Exchange { genesis_hash: cluster.cluster.clone(), delegation: None, request: Request::Execute { command, history } };let response=cluster.execute(actor.parse().map_err(super::err)?,exchange,protocol).await.map_err(ForwardError::from);send(&mut stream,&response,MAX_RPC).await},
             Rpc::Clock { time_ms } => { let accepted=clock_matches(time_ms,crate::journal::now_ms()?); send(&mut stream,&accepted,MAX_RPC).await },
-            Rpc::Read { actor } => { let response=cluster.snapshot(actor.parse().map_err(super::err)?).await.map_err(|e|e.to_string()); send(&mut stream,&response,crate::journal::MAX_SNAPSHOT).await },
+            Rpc::Read { actor } => { let response=cluster.snapshot(actor.parse().map_err(super::err)?).await.map_err(ForwardError::from); send(&mut stream,&response,crate::journal::MAX_SNAPSHOT).await },
             Rpc::Append(req)=>{if req.vote.leader_id.node_id!=envelope.sender{return Err(Error::Denied);}send(&mut stream,&cluster.raft.append_entries(req).await,MAX_RPC).await},
             Rpc::Vote(req)=>{if req.vote.leader_id.node_id!=envelope.sender{return Err(Error::Denied);}send(&mut stream,&cluster.raft.vote(req).await,MAX_RPC).await},
             Rpc::Snapshot(req)=>{if req.vote.leader_id.node_id!=envelope.sender||req.offset>16*1024*1024||req.data.len()>65536||req.offset.saturating_add(req.data.len() as u64)>16*1024*1024{return Err(Error::Denied);}send(&mut stream,&cluster.raft.install_snapshot(req).await,MAX_RPC).await}
@@ -200,19 +214,23 @@ pub async fn serve<D: Domain>(cluster: Arc<Cluster<D>>, protocol: &'static str) 
           tasks.spawn(async move{let _permit=permit;let result=timeout(Duration::from_secs(30),async{
            let exchange:Exchange=receive(&mut stream,crate::journal::MAX_SNAPSHOT).await?;
            let result=async {
-            let applied=match exchange.request {
-                Request::Genesis=>return Ok(Response::<D>::genesis(cluster.store.genesis().await)),
+            match &exchange.request {
+                Request::Genesis=>{
+                    if exchange.delegation.is_some() {return Err(Error::Denied);}
+                    Ok(Response::<D>::genesis(cluster.store.genesis().await))
+                },
                 Request::Snapshot=>{
-                    if exchange.genesis_hash!=cluster.cluster {return Err(Error::Denied);}
-                    return cluster.response(peer).await;
+                    let actor=cluster.actor(peer,&exchange,protocol).await?;
+                    cluster.response(actor).await
                 },
-                Request::Execute{command,history}=>{
-                    if exchange.genesis_hash!=cluster.cluster {return Err(Error::Denied);}
-                    cluster.execute(peer,command,history).await?
+                Request::Execute{command,..}=>{
+                    let command=command.clone();
+                    let applied=cluster.execute(peer,exchange,protocol).await?;
+                    if let Some(error)=applied.error {return Err(Error::Protocol(error));}
+                    let actor=command.verify::<D>()?.0.parse().map_err(super::err)?;
+                    cluster.response(actor).await
                 },
-            };
-            if let Some(error)=applied.error {return Err(Error::Protocol(error));}
-            cluster.response(peer).await
+            }
            }.await;
            let response=match result {Ok(response)=>response,Err(e)=>Response::<D>::rejected(e)};
            send(&mut stream,&response,crate::journal::MAX_SNAPSHOT).await
@@ -257,9 +275,17 @@ pub(super) async fn forward_request<T: DeserializeOwned, D: Domain>(
             MAX_RPC,
         )
         .await?;
-        receive::<std::result::Result<T, String>>(&mut stream, crate::journal::MAX_SNAPSHOT)
+        receive::<std::result::Result<T, ForwardError>>(&mut stream, crate::journal::MAX_SNAPSHOT)
             .await?
-            .map_err(super::err)
+            .map_err(|error| match error {
+                ForwardError::Classified(failure)
+                    if failure.code == protocol::ClientErrorCode::Conflict =>
+                {
+                    Error::Conflict
+                }
+                ForwardError::Classified(failure) => super::err(failure.message),
+                ForwardError::Other(message) => super::err(message),
+            })
     };
     timeout(Duration::from_secs(15), operation)
         .await
