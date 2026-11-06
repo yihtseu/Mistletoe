@@ -1,6 +1,6 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 //! Shared native clients for governance, LLM and federated operations services.
-pub use authority::journal;
+pub mod journal;
 pub use identity::{Identity, PeerId};
 pub use node::{AddressProtocol, Multiaddr, Node, NodeConfig, ServiceId};
 pub use protocol::{self, Error, Result};

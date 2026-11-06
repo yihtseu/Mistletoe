@@ -231,3 +231,220 @@ pub async fn fetch_business_genesis<D: Domain>(
         crate::protocol::digest(&serde_json::to_vec(&genesis).map_err(crate::Error::protocol)?);
     Ok((genesis, pin))
 }
+
+/// Fetch and replay the authenticated identity source, returning only records after
+/// the supplied verified anchor and the current checkpoint. No local signing key or
+/// durable caller log is needed. The genesis pin comes from the business binding.
+pub async fn history_since(
+    node: &Node,
+    peer: PeerId,
+    genesis_hash: &str,
+    checkpoint: Option<&TrustCheckpoint>,
+) -> Result<(journal::TrustHistory, TrustCheckpoint)> {
+    history_since_with(genesis_hash, checkpoint, |query| request(node, peer, query)).await
+}
+
+async fn history_since_with<F, Fut>(
+    genesis_hash: &str,
+    checkpoint: Option<&TrustCheckpoint>,
+    mut fetch: F,
+) -> Result<(journal::TrustHistory, TrustCheckpoint)>
+where
+    F: FnMut(TrustRequest) -> Fut,
+    Fut: std::future::Future<Output = Result<TrustResponse>>,
+{
+    let response = fetch(TrustRequest::Genesis).await?;
+    let mut observed = response.checkpoint;
+    let genesis = unwrap_genesis(response.error, response.genesis)?;
+    let mut state = TrustState::new(&genesis, genesis_hash)?;
+    let anchor = checkpoint
+        .cloned()
+        .unwrap_or_else(|| state.checkpoint().clone());
+    if anchor.genesis != genesis_hash || observed.genesis != genesis_hash {
+        return Err(crate::Error::Denied);
+    }
+    let mut anchored = state.checkpoint() == &anchor;
+    let mut records = Vec::new();
+    loop {
+        let previous = state.checkpoint().clone();
+        let response = fetch(TrustRequest::Read {
+            checkpoint: previous.clone(),
+        })
+        .await?;
+        if response.error.is_some()
+            || response.checkpoint.genesis != genesis_hash
+            || response.checkpoint.sequence < observed.sequence
+            || (response.checkpoint.sequence == observed.sequence
+                && response.checkpoint != observed)
+            || response.records.len() > crate::protocol::MAX_TRUST_PAGE
+        {
+            return Err(crate::Error::Denied);
+        }
+        observed = response.checkpoint.clone();
+        for record in response.records {
+            state.apply(&record)?;
+            if anchored {
+                records.push(record);
+            } else if state.checkpoint() == &anchor {
+                anchored = true;
+            }
+        }
+        if state.checkpoint() == &response.checkpoint {
+            if !anchored {
+                return Err(crate::Error::Denied);
+            }
+            return Ok((
+                journal::TrustHistory { genesis, records },
+                response.checkpoint,
+            ));
+        }
+        if state.checkpoint().sequence <= previous.sequence
+            || state.checkpoint().sequence >= response.checkpoint.sequence
+        {
+            return Err(crate::Error::Denied);
+        }
+    }
+}
+
+#[cfg(test)]
+mod history_tests {
+    use super::*;
+    use protocol::{MAX_TRUST_PAGE, TrustFounder};
+
+    fn history() -> (TrustGenesis, String, Vec<TrustRecord>, Vec<TrustCheckpoint>) {
+        let root = Identity::generate();
+        let genesis = TrustGenesis {
+            federation: "history-test".into(),
+            quorum: 1,
+            founders: vec![TrustFounder {
+                member: "chair".into(),
+                club: "club".into(),
+                public_key: root.public_key().encode_protobuf(),
+            }],
+        };
+        let pin = TrustState::genesis_digest(&genesis).unwrap();
+        let mut state = TrustState::new(&genesis, &pin).unwrap();
+        let mut records = Vec::new();
+        let mut checkpoints = vec![state.checkpoint().clone()];
+        for _ in 0..=MAX_TRUST_PAGE {
+            let mut record = state.draft(TrustAction::ConfirmMember {
+                member: "chair".into(),
+                club: "club".into(),
+                device: None,
+                evidence: "manual".into(),
+                verifier: None,
+            });
+            sign(&mut record, &root).unwrap();
+            state.apply(&record).unwrap();
+            records.push(record);
+            checkpoints.push(state.checkpoint().clone());
+        }
+        (genesis, pin, records, checkpoints)
+    }
+
+    fn reply(
+        genesis: &TrustGenesis,
+        records: &[TrustRecord],
+        checkpoints: &[TrustCheckpoint],
+        query: TrustRequest,
+    ) -> TrustResponse {
+        let (genesis, records) = match query {
+            TrustRequest::Genesis => (Some(genesis.clone()), Vec::new()),
+            TrustRequest::Read { checkpoint } => {
+                assert_eq!(&checkpoint, &checkpoints[checkpoint.sequence as usize]);
+                (
+                    None,
+                    records
+                        .iter()
+                        .skip(checkpoint.sequence as usize)
+                        .take(MAX_TRUST_PAGE)
+                        .cloned()
+                        .collect(),
+                )
+            }
+            _ => panic!("history must never append"),
+        };
+        TrustResponse {
+            checkpoint: checkpoints.last().unwrap().clone(),
+            genesis,
+            records,
+            error: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn history_since_verifies_pages_and_returns_only_records_after_anchor() {
+        let (genesis, pin, records, checkpoints) = history();
+        for anchor in [None, Some(&checkpoints[3]), checkpoints.last()] {
+            let (history, current) = history_since_with(&pin, anchor, |query| {
+                std::future::ready(Ok(reply(&genesis, &records, &checkpoints, query)))
+            })
+            .await
+            .unwrap();
+            assert_eq!(&current, checkpoints.last().unwrap());
+            assert_eq!(
+                history.records,
+                records[anchor.map_or(0, |c| c.sequence as usize)..]
+            );
+        }
+        let mut fork = checkpoints[3].clone();
+        fork.head = "f".repeat(64);
+        let mut future = checkpoints.last().unwrap().clone();
+        future.sequence += 1;
+        for anchor in [&fork, &future] {
+            assert!(
+                history_since_with(&pin, Some(anchor), |query| {
+                    std::future::ready(Ok(reply(&genesis, &records, &checkpoints, query)))
+                })
+                .await
+                .is_err()
+            );
+        }
+        assert!(
+            history_since_with(&"0".repeat(64), None, |query| {
+                std::future::ready(Ok(reply(&genesis, &records, &checkpoints, query)))
+            })
+            .await
+            .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn history_since_rejects_untrusted_pages() {
+        let (genesis, pin, records, checkpoints) = history();
+        for invalid in [
+            "error",
+            "genesis",
+            "rollback",
+            "empty-rollback",
+            "oversized",
+            "stalled",
+            "head",
+            "signature",
+        ] {
+            let result = history_since_with(&pin, None, |query| {
+                let read = matches!(query, TrustRequest::Read { .. });
+                let mut response = reply(&genesis, &records, &checkpoints, query);
+                if read {
+                    match invalid {
+                        "error" => response.error = Some("unavailable".into()),
+                        "genesis" => response.checkpoint.genesis = "0".repeat(64),
+                        "rollback" => response.checkpoint = checkpoints[0].clone(),
+                        "empty-rollback" => {
+                            response.checkpoint = checkpoints[0].clone();
+                            response.records.clear();
+                        }
+                        "oversized" => response.records.push(records[0].clone()),
+                        "stalled" => response.records.clear(),
+                        "head" => response.checkpoint.head = "0".repeat(64),
+                        "signature" => response.records[0].signatures[0].signature[0] ^= 1,
+                        _ => unreachable!(),
+                    }
+                }
+                std::future::ready(Ok(response))
+            })
+            .await;
+            assert!(result.is_err(), "accepted {invalid}");
+        }
+    }
+}

@@ -1,6 +1,6 @@
 //! Governance protocol assembly over the durable journal.
 use crate::{Error, Result};
-pub use journal::journal::*;
+pub use journal::{journal::*, mcp};
 use state::Domain;
 const CHUNK_SIZE: usize = crate::protocol::MAX_FRAME - 64;
 
@@ -142,9 +142,7 @@ pub async fn request<D: Domain>(
     request: Request,
     protocol: &'static str,
 ) -> Result<Response<D>> {
-    protocol::validate_digest(genesis_hash)
-        .map_err(|_| Error::protocol("a pinned lowercase genesis SHA-256 is required"))?;
-    let mut response = exchange(
+    request_exchange(
         node,
         peer,
         &Exchange {
@@ -154,8 +152,20 @@ pub async fn request<D: Domain>(
         },
         protocol,
     )
-    .await?;
-    response.verify(genesis_hash)?;
+    .await
+}
+
+/// Send a relay exchange with an optional delegation and verify the pinned reply.
+pub async fn request_exchange<D: Domain>(
+    node: &crate::Node,
+    peer: crate::PeerId,
+    request: &Exchange,
+    protocol: &'static str,
+) -> Result<Response<D>> {
+    protocol::validate_digest(&request.genesis_hash)
+        .map_err(|_| Error::protocol("a pinned lowercase genesis SHA-256 is required"))?;
+    let mut response = exchange(node, peer, request, protocol).await?;
+    response.verify(&request.genesis_hash)?;
     // Never accept a server-supplied identity projection as verified facts.
     response.identity_view = None;
     Ok(response)

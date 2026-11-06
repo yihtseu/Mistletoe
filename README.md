@@ -52,6 +52,15 @@ format and digest failures map to `Protocol`; nonce reuse and a changed journal
 head map to `Conflict`; a full replay cache maps to `Capacity`. A head conflict
 requires signing a new command against the current head and a new envelope nonce.
 
+`client::journal::request_delegated` sends a journal request through a caller-owned
+relay node with an optional envelope, verifies the pinned authority response, and
+clears any unverified identity projection. `client::trust::history_since`, also
+available through `client::journal`, replays paginated identity records against the
+business identity genesis pin and returns history after the journal anchor plus
+the current checkpoint. It rejects forks, rollback, oversized pages, and stalled
+pagination. Application commands and identity records are drafted and signed by
+the agent locally; the gateway needs only its relay private key.
+
 ## Validation
 
 Select one validation channel for a batch and reuse successful results for unchanged inputs. Standard commands:
