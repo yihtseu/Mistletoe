@@ -21,6 +21,18 @@ use crate::{AccessPolicy, Error, Identity, Result, Service, ServiceId, protocol:
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 const COMMAND_CAPACITY: usize = 64;
 
+/// Projects a game extension binding without making it a transport requirement.
+fn game_profile_session(state: &identity::trust::TrustState, member: &str) -> Option<String> {
+    state.profile(member).map(str::to_owned)
+}
+
+type SessionPolicy = fn(&identity::trust::TrustState, &str) -> Option<String>;
+
+struct SessionPolicies {
+    changes: watch::Receiver<()>,
+    extension: Option<SessionPolicy>,
+}
+
 /// Bounds apply equally to standalone and embedded relay hosts.
 #[derive(Clone, Debug)]
 pub struct RelayConfig {
@@ -53,6 +65,11 @@ pub struct NodeConfig {
     pub discovery_server: bool,
     pub lan_discovery: bool,
     pub bootstrap: Vec<Multiaddr>,
+    /// Optional extension binding for trusted sessions. A change in its return value
+    /// closes the session; `None` disables extension checks, retaining live trust checks.
+    /// Defaults to the game profile binding for compatibility. This does not change
+    /// the legacy game extension fields included in admission claims.
+    pub session_policy: Option<SessionPolicy>,
 }
 
 impl Default for NodeConfig {
@@ -73,6 +90,7 @@ impl Default for NodeConfig {
             discovery_server: false,
             lan_discovery: false,
             bootstrap: Vec::new(),
+            session_policy: Some(game_profile_session),
         }
     }
 }
@@ -279,6 +297,7 @@ impl Node {
             config.max_sessions,
             config.bootstrap,
             changes,
+            config.session_policy,
         ));
         let mut node = Self {
             peer,
@@ -566,6 +585,7 @@ async fn run(
     max_sessions: usize,
     bootstrap: Vec<Multiaddr>,
     policy_changes: watch::Receiver<()>,
+    session_policy: Option<SessionPolicy>,
 ) {
     let local = *swarm.local_peer_id();
     let permits = Arc::new(Semaphore::new(max_sessions));
@@ -683,10 +703,10 @@ async fn run(
             Some((peer, stream)) = sessions.next() => {
                 let Ok(permit) = handlers.clone().try_acquire_owned() else { continue; };
                 let (catalog, incoming, permits) = (catalog.clone(), incoming.clone(), permits.clone());
-                let changes = policy_changes.clone();
+                let policies = SessionPolicies { changes: policy_changes.clone(), extension: session_policy };
                 tasks.spawn(async move {
                     let _permit = permit;
-                    let result = timeout(REQUEST_TIMEOUT, accept_session(peer, local, stream, catalog, incoming, permits, changes)).await;
+                    let result = timeout(REQUEST_TIMEOUT, accept_session(peer, local, stream, catalog, incoming, permits, policies)).await;
                     if !matches!(result, Ok(Ok(()))) { tracing::debug!(%peer, "session negotiation failed"); }
                 });
             }
@@ -756,7 +776,7 @@ async fn accept_session(
     catalog: Catalog,
     incoming: mpsc::Sender<IncomingSession>,
     permits: Arc<Semaphore>,
-    changes: watch::Receiver<()>,
+    policies: SessionPolicies,
 ) -> Result<()> {
     let request: OpenRequest = read_frame(&mut stream).await?;
     let id: ServiceId = request.service_id.parse()?;
@@ -770,18 +790,19 @@ async fn accept_session(
         )
         .await;
     };
+    let mut session_binding = None;
     let authorization: Result<Option<Vec<u8>>> = match &service.access {
-        AccessPolicy::Trust { view, requirement } => view
-            .authorize(
-                &peer.to_string(),
-                &local.to_string(),
-                &id.to_string(),
-                requirement,
-            )
+        AccessPolicy::Trust { view, .. } | AccessPolicy::TrustAny { view, .. } => service
+            .access
+            .authorize_member(peer, local, id)
             .and_then(|member| {
                 let state = view.state()?;
+                session_binding = policies
+                    .extension
+                    .and_then(|policy| policy(&state, &member));
                 let claims = crate::protocol::TrustAdmission {
                     clubs: state.clubs(&member),
+                    // Legacy game extension claim; independent of session policy.
                     game_profile: state.profile(&member).map(str::to_owned),
                     member,
                 };
@@ -805,19 +826,17 @@ async fn accept_session(
             .await;
         }
     };
-    let guard = if let AccessPolicy::Trust { .. } = &service.access {
+    let guard = if matches!(
+        service.access,
+        AccessPolicy::Trust { .. } | AccessPolicy::TrustAny { .. }
+    ) {
         Some(trust_guard(
             peer,
             local,
             id,
             catalog.clone(),
-            changes,
-            claims
-                .as_ref()
-                .and_then(|proof| {
-                    serde_json::from_slice::<crate::protocol::TrustAdmission>(proof).ok()
-                })
-                .and_then(|claims| claims.game_profile),
+            policies,
+            session_binding,
         ))
     } else {
         None
@@ -881,9 +900,13 @@ fn trust_guard(
     local: PeerId,
     id: ServiceId,
     catalog: Catalog,
-    mut changes: watch::Receiver<()>,
-    expected_profile: Option<String>,
+    policies: SessionPolicies,
+    expected_binding: Option<String>,
 ) -> AuthorizationGuard {
+    let SessionPolicies {
+        mut changes,
+        extension: session_policy,
+    } = policies;
     let allowed = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let permit = allowed.clone();
     let future = Box::pin(async move {
@@ -894,10 +917,16 @@ fn trust_guard(
                 let Some(service) = services.get(&id) else {
                     return;
                 };
-                let AccessPolicy::Trust { view, requirement } = &service.access else {
-                    return;
+                let (view, requirements) = match &service.access {
+                    AccessPolicy::Trust { view, requirement } => {
+                        (view.clone(), vec![requirement.clone()])
+                    }
+                    AccessPolicy::TrustAny { view, requirements } => {
+                        (view.clone(), requirements.clone())
+                    }
+                    _ => return,
                 };
-                let mut view = view.clone();
+                let mut view = view;
                 view.mark_seen();
                 let Ok(state) = view.state() else {
                     return;
@@ -905,18 +934,18 @@ fn trust_guard(
                 let Some(member) = state.member_for_device(&peer.to_string()) else {
                     return;
                 };
-                if state.profile(member) != expected_profile.as_deref() {
+                if session_policy.is_some_and(|policy| policy(&state, member) != expected_binding) {
                     return;
                 }
-                if view
-                    .authorize(
+                if !requirements.iter().any(|requirement| {
+                    view.authorize(
                         &peer.to_string(),
                         &local.to_string(),
                         &id.to_string(),
                         requirement,
                     )
-                    .is_err()
-                {
+                    .is_ok()
+                }) {
                     return;
                 }
                 view
@@ -993,5 +1022,235 @@ impl futures::AsyncWrite for SessionStream {
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<std::io::Result<()>> {
         std::pin::Pin::new(std::task::ready!(self.checked(cx))?).poll_close(cx)
+    }
+}
+
+#[cfg(test)]
+mod session_policy_tests {
+    use super::*;
+    use identity::trust::{self, TrustAction, TrustFounder, TrustGenesis, TrustState};
+    use journal::trust::TrustLog;
+    use std::{path::PathBuf, sync::atomic::Ordering, task::Context};
+
+    struct LogDirectory(PathBuf);
+
+    impl Drop for LogDirectory {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    struct Fixture {
+        log: TrustLog,
+        key: Identity,
+        local: PeerId,
+        id: ServiceId,
+        catalog: Catalog,
+        changes: watch::Sender<()>,
+        _directory: LogDirectory,
+    }
+
+    impl Fixture {
+        async fn new(any: bool) -> Self {
+            let key = Identity::generate();
+            let genesis = TrustGenesis {
+                federation: "session-policy-test".into(),
+                quorum: 1,
+                founders: vec![TrustFounder {
+                    member: "member".into(),
+                    club: "club".into(),
+                    public_key: key.public_key().encode_protobuf(),
+                }],
+            };
+            let directory = LogDirectory(
+                std::env::temp_dir().join(format!("union-session-policy-{}", ServiceId::new())),
+            );
+            std::fs::create_dir(&directory.0).unwrap();
+            let log = TrustLog::open(
+                &directory.0.join("identity.jsonl"),
+                &genesis,
+                &TrustState::genesis_digest(&genesis).unwrap(),
+            )
+            .unwrap();
+            log.mark_current().unwrap();
+            let view = log.view(Duration::from_secs(60)).unwrap();
+            let requirement = crate::protocol::TrustRequirement {
+                clubs: ["club".into()].into(),
+                permission: None,
+            };
+            let access = if any {
+                AccessPolicy::TrustAny {
+                    view,
+                    requirements: vec![
+                        crate::protocol::TrustRequirement {
+                            clubs: ["other-club".into()].into(),
+                            permission: None,
+                        },
+                        requirement,
+                    ],
+                }
+            } else {
+                AccessPolicy::Trust { view, requirement }
+            };
+            let id = ServiceId::new();
+            let catalog = Arc::new(RwLock::new(HashMap::from([(
+                id,
+                Service {
+                    id,
+                    name: "generic-member-service".into(),
+                    protocol: "/test/session-policy/1".into(),
+                    metadata: vec![],
+                    access,
+                },
+            )])));
+            let (changes, _) = watch::channel(());
+            Self {
+                log,
+                key,
+                local: Identity::generate().peer_id(),
+                id,
+                catalog,
+                changes,
+                _directory: directory,
+            }
+        }
+
+        fn append(&mut self, action: TrustAction) {
+            let mut record = self.log.state().draft(action);
+            trust::sign(&mut record, &self.key).unwrap();
+            self.log.append(record).unwrap();
+        }
+
+        fn profile(&mut self, profile: &str) {
+            self.append(TrustAction::BindGameProfile {
+                member: "member".into(),
+                club: "club".into(),
+                profile: profile.into(),
+            });
+        }
+
+        fn guard(&self, policy: Option<SessionPolicy>) -> AuthorizationGuard {
+            trust_guard(
+                self.key.peer_id(),
+                self.local,
+                self.id,
+                self.catalog.clone(),
+                SessionPolicies {
+                    changes: self.changes.subscribe(),
+                    extension: policy,
+                },
+                policy.and_then(|binding| binding(self.log.state(), "member")),
+            )
+        }
+    }
+
+    fn active(guard: &mut AuthorizationGuard) {
+        let waker = futures::task::noop_waker();
+        assert!(
+            guard
+                .future
+                .as_mut()
+                .poll(&mut Context::from_waker(&waker))
+                .is_pending()
+        );
+        assert!(guard.allowed.load(Ordering::Relaxed));
+    }
+
+    fn revoked(guard: &mut AuthorizationGuard) {
+        let waker = futures::task::noop_waker();
+        assert!(
+            guard
+                .future
+                .as_mut()
+                .poll(&mut Context::from_waker(&waker))
+                .is_ready()
+        );
+        assert!(!guard.allowed.load(Ordering::Relaxed));
+    }
+
+    #[tokio::test]
+    async fn optional_profile_policy_preserves_generic_sessions_and_default_profile_revocation() {
+        for any in [false, true] {
+            for initially_bound in [false, true] {
+                let mut fixture = Fixture::new(any).await;
+                if initially_bound {
+                    fixture.profile("0123456789abcdef0123456789abcdef");
+                }
+                let mut generic = fixture.guard(None);
+                let mut game = fixture.guard(NodeConfig::default().session_policy);
+                active(&mut generic);
+                active(&mut game);
+
+                // An unrelated identity record and catalog notification revoke neither session.
+                fixture.append(TrustAction::RegisterService {
+                    service: fixture.id.to_string(),
+                    audience: fixture.key.peer_id().to_string(),
+                    club: "club".into(),
+                });
+                fixture.changes.send_replace(());
+                active(&mut generic);
+                active(&mut game);
+
+                fixture.profile("fedcba9876543210fedcba9876543210");
+                active(&mut generic);
+                revoked(&mut game);
+
+                // Opting out of the extension never opts out of membership revocation.
+                fixture.append(TrustAction::RevokeMembership {
+                    member: "member".into(),
+                    club: "club".into(),
+                });
+                revoked(&mut generic);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn injected_session_binding_can_track_members_instead_of_game_profile() {
+        let mut fixture = Fixture::new(false).await;
+        let mut guard = fixture.guard(Some(|state, _member| {
+            Some(state.members().len().to_string())
+        }));
+        active(&mut guard);
+        fixture.profile("0123456789abcdef0123456789abcdef");
+        active(&mut guard);
+        let other = Identity::generate();
+        let mut record = fixture.log.state().draft(TrustAction::ConfirmMember {
+            member: "other-member".into(),
+            club: "club".into(),
+            device: Some(other.peer_id().to_string()),
+            evidence: "manual".into(),
+            verifier: None,
+        });
+        trust::sign(&mut record, &fixture.key).unwrap();
+        trust::sign(&mut record, &other).unwrap();
+        fixture.log.append(record).unwrap();
+        // Generic authorization still permits the caller, but the injected binding changes.
+        let services = fixture.catalog.read().await;
+        services[&fixture.id]
+            .access
+            .authorize(fixture.key.peer_id(), fixture.local, fixture.id)
+            .unwrap();
+        revoked(&mut guard);
+    }
+
+    #[tokio::test]
+    async fn disabled_extension_still_rejects_revoked_devices_and_stale_authority() {
+        for any in [false, true] {
+            for stale in [false, true] {
+                let mut fixture = Fixture::new(any).await;
+                let mut guard = fixture.guard(None);
+                active(&mut guard);
+                if stale {
+                    fixture.log.mark_stale();
+                } else {
+                    fixture.append(TrustAction::RevokeDevice {
+                        member: "member".into(),
+                        device: fixture.key.peer_id().to_string(),
+                    });
+                }
+                revoked(&mut guard);
+            }
+        }
     }
 }

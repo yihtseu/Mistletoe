@@ -74,6 +74,7 @@ pub struct TrustState {
     revoked_devices: BTreeSet<String>,
     memberships: BTreeSet<(String, String)>,
     revoked_memberships: BTreeSet<(String, String)>,
+    // Game extension facts retained here to preserve replay and serialized state hashes.
     profiles: BTreeMap<String, String>,
     chair_epoch: u64,
     successions: BTreeMap<String, Succession>,
@@ -155,6 +156,8 @@ impl TrustState {
             .map(|(_, c)| c.clone())
             .collect()
     }
+    /// Game extension binding, independent of generic membership and permissions.
+    /// Retained for existing game consumers; transport policies may opt out of using it.
     pub fn profile(&self, member: &str) -> Option<&str> {
         self.profiles.get(member).map(String::as_str)
     }
@@ -310,6 +313,8 @@ impl TrustState {
                 club,
                 profile,
             } => {
+                // Game extension validation. Keep the protocol validator and action layout
+                // unchanged so historical signatures and replay hashes remain valid.
                 if !(self.chair(club, signers)
                     || self.verifiers.values().any(|v| {
                         !v.revoked
