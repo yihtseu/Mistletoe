@@ -17,7 +17,18 @@ pub struct Field {
     pub kind: FieldKind,
     pub optional: bool,
     pub generated: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub suggestions: Vec<String>,
 }
+
+/// Optional field suggestions supplied by the terminal's domain.
+pub trait Suggestions {
+    fn for_field(&self, _field: &str) -> Vec<String> {
+        Vec::new()
+    }
+}
+
+impl Suggestions for () {}
 #[derive(Clone, Copy, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FieldKind {
@@ -111,6 +122,7 @@ fn form(value: &Value) -> Result<ActionForm> {
         }
         fields.push(Field {
             name: name.clone(),
+            suggestions: Vec::new(),
             optional: action == "confirm_member" && name == "device",
             generated: matches!(
                 (action, name.as_str()),
@@ -460,8 +472,18 @@ pub enum Request {
     NewServiceId,
 }
 pub fn execute(request: Request) -> Result<Value> {
+    execute_with(request, &())
+}
+
+pub fn execute_with<S: Suggestions>(request: Request, suggestions: &S) -> Result<Value> {
     match request {
-        Request::Forms => serde_json::to_value(forms()?).map_err(Error::protocol),
+        Request::Forms => {
+            let mut forms = forms()?;
+            for field in forms.iter_mut().flat_map(|form| &mut form.fields) {
+                field.suggestions = suggestions.for_field(&field.name);
+            }
+            serde_json::to_value(forms).map_err(Error::protocol)
+        }
         Request::BuildAction { action, fields } => {
             serde_json::to_value(build_action(&action, fields)?).map_err(Error::protocol)
         }
@@ -481,5 +503,50 @@ pub fn execute(request: Request) -> Result<Value> {
         Request::BuildRoles { member, roles } => build_roles(member, roles),
         Request::BuildConsensus { members } => build_consensus(members),
         Request::NewServiceId => Ok(Value::String(ServiceId::new().to_string())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn domain_suggestions_only_extend_form_metadata() {
+        struct DomainSuggestions;
+        impl Suggestions for DomainSuggestions {
+            fn for_field(&self, field: &str) -> Vec<String> {
+                match field {
+                    "kind" => vec!["badge".into()],
+                    "evidence" => vec!["contact".into()],
+                    _ => Vec::new(),
+                }
+            }
+        }
+        let plain = execute(Request::Forms).unwrap();
+        let mut suggested = execute_with(Request::Forms, &DomainSuggestions).unwrap();
+        for form in suggested.as_array_mut().unwrap() {
+            for field in form["fields"].as_array_mut().unwrap() {
+                let expected = DomainSuggestions.for_field(field["name"].as_str().unwrap());
+                if expected.is_empty() {
+                    assert!(field.get("suggestions").is_none());
+                } else {
+                    assert_eq!(field["suggestions"], json!(expected));
+                    field.as_object_mut().unwrap().remove("suggestions");
+                }
+            }
+        }
+        assert_eq!(plain, suggested);
+        // Suggestions never restrict free-form protocol values.
+        let request = || Request::BuildAction {
+            action: "bind_attribute".into(),
+            fields: json!({"member":"m","club":"c","kind":"custom","value":"v"})
+                .as_object()
+                .unwrap()
+                .clone(),
+        };
+        assert_eq!(
+            execute(request()).unwrap(),
+            execute_with(request(), &DomainSuggestions).unwrap()
+        );
     }
 }
