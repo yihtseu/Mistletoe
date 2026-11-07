@@ -9,12 +9,96 @@ use std::{
     marker::PhantomData,
 };
 
+/// Optional business hooks for deterministic workflows around a domain.
+/// Implement it to opt in; omitted hooks retain their defaults.
+pub trait Workflow: Domain {
+    fn point_balance(_state: &Self::State, _account: &protocol::PointAccount) -> Result<u64> {
+        Err(Error::Denied)
+    }
+    fn debit_points(
+        _state: &mut Self::State,
+        _account: &protocol::PointAccount,
+        _amount: u64,
+    ) -> Result<()> {
+        Err(Error::Denied)
+    }
+    fn credit_points(
+        _state: &mut Self::State,
+        _account: &protocol::PointAccount,
+        _amount: u64,
+    ) -> Result<()> {
+        Err(Error::Denied)
+    }
+    /// Automatic tasks require a payer's signed, scoped budget authorization.
+    fn workflow_payer(
+        _state: &Self::State,
+        _action: &Self::Action,
+    ) -> Result<(protocol::PointAccount, protocol::AiAllowance)> {
+        Err(Error::Denied)
+    }
+    fn debit_ai_allowance(
+        _state: &mut Self::State,
+        _account: &protocol::PointAccount,
+        _allowance: &protocol::AiAllowance,
+        _amount: u64,
+    ) -> Result<()> {
+        Err(Error::Denied)
+    }
+    fn refund_ai_allowance(
+        _state: &mut Self::State,
+        _account: &protocol::PointAccount,
+        _allowance: &protocol::AiAllowance,
+        _amount: u64,
+    ) -> Result<()> {
+        Err(Error::Denied)
+    }
+    fn ai_document_action(_id: &str, _member: &str, _worker: &str) -> Result<Self::Action> {
+        Err(Error::Denied)
+    }
+    /// Resolve an immutable domain artifact; never performs I/O during replay.
+    fn artifact(_state: &Self::State, _cid: &str) -> Result<Vec<u8>> {
+        Err(Error::NotFound)
+    }
+    /// Resolve the signed material for a review of this action.
+    /// Domains opt in; an arbitrary caller-supplied file is not review evidence.
+    fn review_artifact(_state: &Self::State, _action: &Self::Action) -> Result<String> {
+        Err(Error::Denied)
+    }
+    fn workflow_input(_state: &Self::State, _action: &Self::Action) -> Result<Vec<u8>> {
+        Err(Error::Denied)
+    }
+    fn workflow_worker(_state: &Self::State, _action: &Self::Action) -> Option<String> {
+        None
+    }
+    fn requires_ai_review(_state: &Self::State, _action: &Self::Action) -> bool {
+        false
+    }
+    /// Clubs whose presidents must sign the action before execution.
+    fn approval_clubs(_state: &Self::State, _action: &Self::Action) -> Result<BTreeSet<String>> {
+        Ok(BTreeSet::new())
+    }
+    fn transition_with_artifact(
+        state: &mut Self::State,
+        ctx: &Context<'_>,
+        action: Self::Action,
+        _artifact: Option<String>,
+    ) -> Result<()> {
+        Self::transition(state, ctx, action)
+    }
+}
+
 const MAX_RECORDS: usize = 10_000;
 const MAX_STAGES: usize = 16;
 const MAX_VERSIONS: usize = 32;
 const MAX_TIMEOUT_MS: u64 = 30 * 86_400_000;
 const MAX_APPROVAL_CLUBS: usize = 128;
 
+/// Workflow execution requires an inner domain that opted in.
+///
+/// ```compile_fail,E0277
+/// fn require_domain<D: state::Domain>() {}
+/// require_domain::<flows::Flows<state::EmptyDomain>>();
+/// ```
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Flows<D: Domain>(PhantomData<D>);
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -524,10 +608,9 @@ fn advance<D: Domain>(flow: &mut Instance<D>, template: &Template, now: u64) -> 
     }
     Ok(())
 }
-impl<D: Domain> Domain for Flows<D> {
-    fn artifact(state: &Self::State, cid: &str) -> Result<Vec<u8>> {
-        D::artifact(&state.inner, cid)
-    }
+impl<D: Workflow> Workflow for Flows<D> {}
+
+impl<D: Workflow> Domain for Flows<D> {
     type State = FlowsState<D>;
     type Action = FlowAction<D>;
     fn transition(state: &mut Self::State, ctx: &Context<'_>, action: Self::Action) -> Result<()> {
@@ -1071,7 +1154,12 @@ impl<D: Domain> Domain for Flows<D> {
 }
 
 /// Pending tasks are derived from committed state, including after an executor restart.
-pub fn ai_job<D: Domain>(state: &FlowsState<D>, id: &str) -> Result<Option<AiJob>> {
+///
+/// ```compile_fail,E0277
+/// let state = flows::FlowsState::<state::EmptyDomain>::default();
+/// flows::ai_job(&state, "request");
+/// ```
+pub fn ai_job<D: Workflow>(state: &FlowsState<D>, id: &str) -> Result<Option<AiJob>> {
     let flow = state.flows.get(id).ok_or(Error::NotFound)?;
     if flow.status != Status::Active {
         return Ok(None);
@@ -1145,7 +1233,7 @@ struct StartDefinition<D: Domain> {
     automatic: bool,
     max_points: Option<u64>,
 }
-fn begin<D: Domain>(
+fn begin<D: Workflow>(
     state: &mut FlowsState<D>,
     ctx: &Context<'_>,
     spec: StartDefinition<D>,
@@ -1266,3 +1354,6 @@ fn begin<D: Domain>(
     );
     Ok(())
 }
+
+#[cfg(test)]
+mod tests;

@@ -1,8 +1,8 @@
 //! Journal-owned AI pricing, escrow, refunds, and provider rewards.
-use crate::{Approver, FlowsState, StageRecord, Template};
+use crate::{Approver, FlowsState, StageRecord, Template, Workflow};
 use protocol::{AiAllowance, Error, LlmUsage, PointAccount, Result};
 use serde::{Deserialize, Serialize};
-use state::{Context, Domain};
+use state::Context;
 use std::collections::BTreeSet;
 
 pub const MEMBER_REQUEST_TIMEOUT_MS: u64 = 180_000;
@@ -67,13 +67,13 @@ pub struct Billing {
     pub max_tokens: u32,
     pub allowance: Option<AiAllowance>,
 }
-fn debit<D: Domain>(inner: &mut D::State, billing: &Billing, amount: u64) -> Result<()> {
+fn debit<D: Workflow>(inner: &mut D::State, billing: &Billing, amount: u64) -> Result<()> {
     if let Some(allowance) = &billing.allowance {
         D::debit_ai_allowance(inner, &billing.payer, allowance, amount)?;
     }
     D::debit_points(inner, &billing.payer, amount)
 }
-pub(crate) fn reserve_records<D: Domain>(
+pub(crate) fn reserve_records<D: Workflow>(
     state: &mut FlowsState<D>,
     ctx: &Context<'_>,
     template: &Template,
@@ -128,7 +128,7 @@ pub(crate) fn reserve_records<D: Domain>(
     }
     Ok(records)
 }
-pub(crate) fn refund<D: Domain>(inner: &mut D::State, record: &mut StageRecord) -> Result<()> {
+pub(crate) fn refund<D: Workflow>(inner: &mut D::State, record: &mut StageRecord) -> Result<()> {
     let points = record.escrowed_points;
     if points == 0 {
         return Ok(());
@@ -152,7 +152,7 @@ pub(crate) fn refund<D: Domain>(inner: &mut D::State, record: &mut StageRecord) 
     }
     Ok(())
 }
-pub(crate) fn settle<D: Domain>(
+pub(crate) fn settle<D: Workflow>(
     state: &mut FlowsState<D>,
     ctx: &Context<'_>,
     instance: &str,
@@ -221,7 +221,7 @@ pub(crate) fn settle<D: Domain>(
     run.refunded_points = refund;
     Ok(())
 }
-pub(crate) fn reserve_retry<D: Domain>(
+pub(crate) fn reserve_retry<D: Workflow>(
     inner: &mut D::State,
     record: &mut StageRecord,
 ) -> Result<()> {
@@ -236,7 +236,7 @@ pub(crate) fn reserve_retry<D: Domain>(
 }
 
 /// Newly minted credits or provider rewards must never make an existing escrow unrefundable.
-pub(crate) fn validate_balances<D: Domain>(state: &FlowsState<D>) -> Result<()> {
+pub(crate) fn validate_balances<D: Workflow>(state: &FlowsState<D>) -> Result<()> {
     let mut held = std::collections::BTreeMap::<PointAccount, u64>::new();
     for flow in state.flows.values() {
         for record in &flow.records {

@@ -160,7 +160,24 @@ Read [AGENTS.md](AGENTS.md) before making changes.
 `federation::prelude` reexports `Namespace`, `TrustGenesis`, `Identity`,
 `NodeConfig`, `AccessPolicy`, `TrustState`, `Domain`, `EmptyDomain`, and the
 assembly and builder types. No game crate is required. Implement `Domain` for
-application transitions; the default is `EmptyDomain`.
+application transitions; the default is `EmptyDomain`. `state::Domain` defines
+only `State`, `Action`, and `transition`. Domains opt into workflow execution
+with an explicit `impl flows::Workflow for MyDomain`; there is no blanket
+implementation. `Flows<D>` implements `Domain` and `Workflow` when `D: Workflow`,
+and `flows::ai_job` requires the same bound. Data types such as `FlowsState<D>`
+retain their `Domain` bound. `EmptyDomain` remains usable for governance without
+implementing `Workflow`.
+
+`flows::Workflow: Domain` owns point balance, debit and credit hooks, workflow
+payer authorization, AI allowance debit and refund hooks, AI document actions,
+artifact and review material lookup, workflow input and worker selection, AI
+review requirements, approval clubs, and transitions with an artifact. Defaults
+return `Denied` for point, allowance, payer, AI document, review material, and
+workflow input operations; artifact lookup returns `NotFound`, worker selection
+returns `None`, AI review is not required, and approval clubs are empty.
+`transition_with_artifact` delegates to `Domain::transition` and ignores the
+artifact. Hooks run deterministically without I/O; their migration does not
+change serialized state, actions, or protocol definitions.
 
 `identity::trust::GenesisBuilder` accepts an explicit namespace, founder peers,
 clubs, public keys, and a strict majority quorum. `build` returns the validated
