@@ -56,10 +56,6 @@ fn validate_lower_hex(value: &str, width: usize) -> crate::Result<()> {
 pub fn validate_digest(value: &str) -> crate::Result<()> {
     validate_lower_hex(value, 64)
 }
-/// Canonical Minecraft profile UUID, without separators.
-pub fn validate_game_profile(value: &str) -> crate::Result<()> {
-    validate_lower_hex(value, 32)
-}
 
 use futures::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use prost::Message;
@@ -1030,10 +1026,15 @@ pub enum TrustAction {
         member: String,
         device: String,
     },
-    BindGameProfile {
+    BindAttribute {
         member: String,
         club: String,
-        profile: String,
+        kind: String,
+        value: String,
+    },
+    UnbindAttribute {
+        member: String,
+        kind: String,
     },
     RevokeDevice {
         member: String,
@@ -1127,7 +1128,7 @@ pub struct TrustBusinessBinding {
 pub struct TrustAdmission {
     pub member: String,
     pub clubs: std::collections::BTreeSet<String>,
-    pub game_profile: Option<String>,
+    pub attributes: std::collections::BTreeMap<String, String>,
 }
 
 #[cfg(test)]

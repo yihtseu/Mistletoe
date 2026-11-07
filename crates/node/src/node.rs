@@ -21,9 +21,10 @@ use crate::{AccessPolicy, Error, Identity, Result, Service, ServiceId, protocol:
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 const COMMAND_CAPACITY: usize = 64;
 
-/// Projects a game extension binding without making it a transport requirement.
-pub fn game_profile_session(state: &identity::trust::TrustState, member: &str) -> Option<String> {
-    state.profile(member).map(str::to_owned)
+/// Requires the selected attribute for trusted sessions and tracks changes to its value.
+pub fn attribute_session(kind: impl Into<String>) -> SessionPolicy {
+    let kind = kind.into();
+    Arc::new(move |state, member| state.attribute(member, &kind).map(str::to_owned))
 }
 
 pub type SessionPolicy =
@@ -67,10 +68,9 @@ pub struct NodeConfig {
     pub discovery_server: bool,
     pub lan_discovery: bool,
     pub bootstrap: Vec<Multiaddr>,
-    /// Optional extension binding for trusted sessions. A change in its return value
-    /// closes the session; `None` disables extension checks, retaining live trust checks.
-    /// Defaults to `None`; hosts can select `game_profile_session`.
-    /// This does not change the legacy game extension fields included in admission claims.
+    /// Optional binding for trusted sessions. A policy returning `None` denies admission;
+    /// a changed or removed binding closes the session. No policy retains live trust checks.
+    /// Defaults to `None`; hosts can select `attribute_session(kind)`.
     pub session_policy: Option<SessionPolicy>,
 }
 
@@ -856,14 +856,11 @@ async fn accept_session(
             .authorize_member(peer, local, id)
             .and_then(|member| {
                 let state = view.state()?;
-                session_binding = policies
-                    .extension
-                    .as_ref()
-                    .and_then(|policy| policy(&state, &member));
+                session_binding =
+                    session_attribute_binding(policies.extension.as_ref(), &state, &member)?;
                 let claims = crate::protocol::TrustAdmission {
                     clubs: state.clubs(&member),
-                    // Legacy game extension claim; independent of session policy.
-                    game_profile: state.profile(&member).map(str::to_owned),
+                    attributes: state.attributes(&member),
                     member,
                 };
                 Ok(Some(serde_json::to_vec(&claims).map_err(network)?))
@@ -955,6 +952,17 @@ pub struct SessionStream {
     guard: Option<AuthorizationGuard>,
 }
 
+fn session_attribute_binding(
+    policy: Option<&SessionPolicy>,
+    state: &identity::trust::TrustState,
+    member: &str,
+) -> Result<Option<String>> {
+    match policy {
+        Some(policy) => policy(state, member).map(Some).ok_or(Error::Denied),
+        None => Ok(None),
+    }
+}
+
 fn trust_guard(
     peer: PeerId,
     local: PeerId,
@@ -994,10 +1002,10 @@ fn trust_guard(
                 let Some(member) = state.member_for_device(&peer.to_string()) else {
                     return;
                 };
-                if session_policy
-                    .as_ref()
-                    .is_some_and(|policy| policy(&state, member) != expected_binding)
-                {
+                if !matches!(
+                    session_attribute_binding(session_policy.as_ref(), &state, member),
+                    Ok(binding) if binding == expected_binding
+                ) {
                     return;
                 }
                 if !requirements.iter().any(|requirement| {
@@ -1186,11 +1194,12 @@ mod session_policy_tests {
             self.log.append(record).unwrap();
         }
 
-        fn profile(&mut self, profile: &str) {
-            self.append(TrustAction::BindGameProfile {
+        fn attribute(&mut self, value: &str) {
+            self.append(TrustAction::BindAttribute {
                 member: "member".into(),
                 club: "club".into(),
-                profile: profile.into(),
+                kind: "badge".into(),
+                value: value.into(),
             });
         }
 
@@ -1243,56 +1252,63 @@ mod session_policy_tests {
     }
 
     #[tokio::test]
-    async fn optional_profile_policy_preserves_generic_sessions_and_explicit_profile_revocation() {
+    async fn attribute_policy_requires_binding_and_closes_sessions_on_change() {
         for any in [false, true] {
-            for initially_bound in [false, true] {
-                let mut fixture = Fixture::new(any).await;
-                if initially_bound {
-                    fixture.profile("0123456789abcdef0123456789abcdef");
-                }
-                let mut generic =
-                    fixture.guard(NodeConfig::new(protocol::Namespace::jlucraft()).session_policy);
-                let game_config = NodeConfig {
-                    session_policy: Some(Arc::new(game_profile_session)),
-                    ..NodeConfig::new(protocol::Namespace::jlucraft())
-                };
-                let mut game = fixture.guard(game_config.session_policy);
-                active(&mut generic);
-                active(&mut game);
+            let mut fixture = Fixture::new(any).await;
+            let policy = attribute_session("badge");
+            assert!(
+                session_attribute_binding(Some(&policy), fixture.log.state(), "member").is_err()
+            );
+            let mut missing = fixture.guard(Some(policy.clone()));
+            revoked(&mut missing);
+            let mut generic = fixture.guard(None);
+            active(&mut generic);
 
-                // An unrelated identity record and catalog notification revoke neither session.
-                fixture.append(TrustAction::RegisterService {
-                    service: fixture.id.to_string(),
-                    audience: fixture.key.peer_id().to_string(),
-                    club: "club".into(),
-                });
-                fixture.changes.send_replace(());
-                active(&mut generic);
-                active(&mut game);
+            fixture.attribute("first");
+            let mut bound = fixture.guard(Some(policy.clone()));
+            active(&mut bound);
+            fixture.append(TrustAction::BindAttribute {
+                member: "member".into(),
+                club: "club".into(),
+                kind: "contact".into(),
+                value: "office".into(),
+            });
+            fixture.changes.send_replace(());
+            active(&mut generic);
+            active(&mut bound);
 
-                fixture.profile("fedcba9876543210fedcba9876543210");
-                active(&mut generic);
-                revoked(&mut game);
+            fixture.attribute("second");
+            active(&mut generic);
+            revoked(&mut bound);
+            let mut rebound = fixture.guard(Some(policy.clone()));
+            active(&mut rebound);
+            fixture.append(TrustAction::UnbindAttribute {
+                member: "member".into(),
+                kind: "badge".into(),
+            });
+            revoked(&mut rebound);
+            active(&mut generic);
+            assert!(
+                session_attribute_binding(Some(&policy), fixture.log.state(), "member").is_err()
+            );
 
-                // Opting out of the extension never opts out of membership revocation.
-                fixture.append(TrustAction::RevokeMembership {
-                    member: "member".into(),
-                    club: "club".into(),
-                });
-                revoked(&mut generic);
-            }
+            fixture.append(TrustAction::RevokeMembership {
+                member: "member".into(),
+                club: "club".into(),
+            });
+            revoked(&mut generic);
         }
     }
 
     #[tokio::test]
-    async fn injected_session_binding_can_track_members_instead_of_game_profile() {
+    async fn injected_session_binding_can_track_members_independently_of_attributes() {
         let mut fixture = Fixture::new(false).await;
         let prefix = String::from("members");
         let mut guard = fixture.guard(Some(Arc::new(move |state, _member| {
             Some(format!("{prefix}:{}", state.members().len()))
         })));
         active(&mut guard);
-        fixture.profile("0123456789abcdef0123456789abcdef");
+        fixture.attribute("first");
         active(&mut guard);
         let other = Identity::generate();
         let mut record = fixture.log.state().draft(TrustAction::ConfirmMember {

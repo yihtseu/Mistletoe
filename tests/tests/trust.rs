@@ -1517,3 +1517,372 @@ async fn replicated_business_replays_signatures_across_failover_and_revocation()
     }
     phone_node.shutdown().await.unwrap();
 }
+
+fn attribute_action(kind: &str, value: &str) -> TrustAction {
+    TrustAction::BindAttribute {
+        member: "person".into(),
+        club: "club-0".into(),
+        kind: kind.into(),
+        value: value.into(),
+    }
+}
+
+fn assert_attribute_denied(f: &Fixture, action: TrustAction, keys: &[&Identity]) {
+    let mut state = f.state.clone();
+    let before = serde_json::to_value(&state).unwrap();
+    assert!(matches!(
+        state.apply(&f.record(action, keys)),
+        Err(Error::Denied)
+    ));
+    assert_eq!(serde_json::to_value(&state).unwrap(), before);
+}
+
+#[test]
+fn attribute_binding_requires_member_and_attestor_signatures() {
+    let mut f = Fixture::new();
+    let person = Identity::generate();
+    let stranger = Identity::generate();
+    f.member("person", &person);
+    let action = attribute_action("badge", "staff-A");
+    for keys in [
+        vec![],
+        vec![&person],
+        vec![&f.roots[0]],
+        vec![&person, &stranger],
+    ] {
+        assert_attribute_denied(&f, action.clone(), &keys);
+    }
+    let record = f.record(action, &[&person, &f.roots[0]]);
+    f.state.apply(&record).unwrap();
+    assert_eq!(f.state.attribute("person", "badge"), Some("staff-A"));
+}
+
+#[test]
+fn attribute_binding_requires_membership_in_attesting_club() {
+    let f = Fixture::new();
+    // A known identity and its own signature still need membership in this club.
+    for member in ["founder-1", "unknown"] {
+        assert_attribute_denied(
+            &f,
+            TrustAction::BindAttribute {
+                member: member.into(),
+                club: "club-0".into(),
+                kind: "badge".into(),
+                value: "staff-A".into(),
+            },
+            &[&f.roots[0], &f.roots[1]],
+        );
+    }
+}
+
+#[test]
+fn attribute_values_are_unique_within_kind_across_clubs() {
+    let mut f = Fixture::new();
+    let person = Identity::generate();
+    f.member("person", &person);
+    let record = f.record(
+        attribute_action("badge", "staff-A"),
+        &[&person, &f.roots[0]],
+    );
+    f.state.apply(&record).unwrap();
+    // Reasserting the same member's binding is allowed.
+    let record = f.record(
+        attribute_action("badge", "staff-A"),
+        &[&person, &f.roots[0]],
+    );
+    f.state.apply(&record).unwrap();
+    let action = |kind: &str| TrustAction::BindAttribute {
+        member: "founder-1".into(),
+        club: "club-1".into(),
+        kind: kind.into(),
+        value: "staff-A".into(),
+    };
+    assert_attribute_denied(&f, action("badge"), &[&f.roots[1]]);
+    let record = f.record(action("contact"), &[&f.roots[1]]);
+    f.state.apply(&record).unwrap();
+    let record = f.record(
+        attribute_action("badge", "staff-B"),
+        &[&person, &f.roots[0]],
+    );
+    f.state.apply(&record).unwrap();
+    let record = f.record(action("badge"), &[&f.roots[1]]);
+    f.state.apply(&record).unwrap();
+    assert_eq!(f.state.attribute("person", "badge"), Some("staff-B"));
+    assert_eq!(f.state.attribute("founder-1", "badge"), Some("staff-A"));
+}
+
+#[test]
+fn attribute_actions_reject_invalid_identifiers() {
+    let mut f = Fixture::new();
+    let person = Identity::generate();
+    f.member("person", &person);
+    let record = f.record(
+        attribute_action("badge", "staff-A"),
+        &[&person, &f.roots[0]],
+    );
+    f.state.apply(&record).unwrap();
+    for action in [
+        attribute_action("badge", "staff-B"),
+        TrustAction::UnbindAttribute {
+            member: "person".into(),
+            kind: "badge".into(),
+        },
+    ] {
+        let value = serde_json::to_value(action).unwrap();
+        for field in ["member", "club", "kind", "value"] {
+            if value.get(field).is_none() {
+                continue;
+            }
+            for invalid in ["", " ", "bad\nkind", "bad\0kind", &"x".repeat(129)] {
+                let mut invalid_action = value.clone();
+                invalid_action[field] = invalid.into();
+                assert_attribute_denied(
+                    &f,
+                    serde_json::from_value(invalid_action).unwrap(),
+                    &[&person, &f.roots[0]],
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn attribute_verifiers_require_matching_live_evidence_and_club() {
+    let mut f = Fixture::new();
+    let person = Identity::generate();
+    let verifier = Identity::generate();
+    f.member("person", &person);
+    // Bind the verifier device so revocation can also be exercised.
+    f.member("verifier", &verifier);
+    for (id, club, evidence, chair) in [
+        ("wrong-kind", "club-0", "contact", 0),
+        ("wrong-club", "club-1", "badge", 1),
+    ] {
+        let record = f.record(
+            TrustAction::AuthorizeVerifier {
+                id: id.into(),
+                club: club.into(),
+                device: verifier.peer_id().to_string(),
+                evidence: [evidence.into()].into(),
+            },
+            &[&f.roots[chair]],
+        );
+        f.state.apply(&record).unwrap();
+    }
+    let action = attribute_action("badge", "staff-A");
+    assert_attribute_denied(&f, action.clone(), &[&person, &verifier]);
+    let record = f.record(
+        TrustAction::AuthorizeVerifier {
+            id: "matching".into(),
+            club: "club-0".into(),
+            device: verifier.peer_id().to_string(),
+            evidence: ["badge".into()].into(),
+        },
+        &[&f.roots[0]],
+    );
+    f.state.apply(&record).unwrap();
+    let record = f.record(action.clone(), &[&person, &verifier]);
+    f.state.apply(&record).unwrap();
+    assert_attribute_denied(&f, action.clone(), &[&verifier]);
+    let mut revoked = f.state.clone();
+    let record = f.record(
+        TrustAction::RevokeVerifier {
+            id: "matching".into(),
+        },
+        &[&f.roots[0]],
+    );
+    revoked.apply(&record).unwrap();
+    assert!(matches!(
+        revoked.apply(&{
+            let mut record = revoked.draft(action.clone());
+            for key in [&person, &verifier] {
+                trust::sign_with_namespace(&mut record, key, &Namespace::jlucraft()).unwrap();
+            }
+            record
+        }),
+        Err(Error::Denied)
+    ));
+    let record = f.record(
+        TrustAction::RevokeDevice {
+            member: "verifier".into(),
+            device: verifier.peer_id().to_string(),
+        },
+        &[&verifier],
+    );
+    f.state.apply(&record).unwrap();
+    assert_attribute_denied(&f, action, &[&person, &verifier]);
+}
+
+#[test]
+fn attribute_unbinding_requires_owner_or_recovery_quorum_and_releases_value() {
+    let mut f = Fixture::new();
+    let person = Identity::generate();
+    f.member("person", &person);
+    let bind = attribute_action("badge", "staff-A");
+    let record = f.record(bind.clone(), &[&person, &f.roots[0]]);
+    f.state.apply(&record).unwrap();
+    let unbind = TrustAction::UnbindAttribute {
+        member: "person".into(),
+        kind: "badge".into(),
+    };
+    for keys in [vec![], vec![&f.roots[0]], vec![&f.roots[2]]] {
+        assert_attribute_denied(&f, unbind.clone(), &keys);
+    }
+    for keys in [vec![&person], vec![&f.roots[0], &f.roots[1]]] {
+        let record = f.record(unbind.clone(), &keys);
+        f.state.apply(&record).unwrap();
+        assert_eq!(f.state.attribute("person", "badge"), None);
+        assert!(f.state.attributes("person").is_empty());
+        assert_attribute_denied(&f, unbind.clone(), &[&person]);
+        let record = f.record(bind.clone(), &[&person, &f.roots[0]]);
+        f.state.apply(&record).unwrap();
+    }
+    let record = f.record(unbind, &[&person]);
+    f.state.apply(&record).unwrap();
+    let record = f.record(
+        TrustAction::BindAttribute {
+            member: "founder-1".into(),
+            club: "club-1".into(),
+            kind: "badge".into(),
+            value: "staff-A".into(),
+        },
+        &[&f.roots[1]],
+    );
+    f.state.apply(&record).unwrap();
+    assert_eq!(f.state.attribute("founder-1", "badge"), Some("staff-A"));
+}
+
+#[tokio::test]
+async fn attribute_sessions_deny_missing_bindings_and_close_after_unbinding() {
+    use futures::{AsyncReadExt, AsyncWriteExt};
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let f = Fixture::new();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("attributes.jsonl");
+        let pin = f.state.checkpoint().genesis.clone();
+        let mut log =
+            TrustLog::open_with_namespace(&path, &f.genesis, &pin, Namespace::jlucraft()).unwrap();
+        log.mark_current().unwrap();
+        let view = log.view(Duration::from_secs(60)).unwrap();
+        let mut server = node::Node::start(
+            Identity::generate(),
+            node::NodeConfig {
+                listen: vec!["/ip4/127.0.0.1/udp/0/quic-v1".parse().unwrap()],
+                session_policy: Some(node::attribute_session("badge")),
+                ..node::NodeConfig::new(Namespace::jlucraft())
+            },
+        )
+        .await
+        .unwrap();
+        let mut incoming = server.take_incoming().unwrap();
+        let service = node::ServiceId::new();
+        server
+            .publish(node::Service {
+                id: service,
+                name: "attributes".into(),
+                protocol: "/test/attributes/1".into(),
+                metadata: vec![],
+                access: node::AccessPolicy::Trust {
+                    view: view.clone(),
+                    requirement: TrustRequirement {
+                        clubs: ["club-0".into()].into(),
+                        permission: None,
+                    },
+                },
+            })
+            .await
+            .unwrap();
+        let client = node::Node::start(
+            f.roots[0].clone(),
+            node::NodeConfig::new(Namespace::jlucraft()),
+        )
+        .await
+        .unwrap();
+        client.dial(server.addresses()[0].clone()).await.unwrap();
+        assert!(matches!(
+            client.open_service(server.peer_id(), service).await,
+            Err(Error::Denied)
+        ));
+        let append = |log: &mut TrustLog, action| {
+            let mut record = log.state().draft(action);
+            trust::sign_with_namespace(&mut record, &f.roots[0], &Namespace::jlucraft()).unwrap();
+            log.append(record).unwrap();
+        };
+        // A different kind cannot satisfy the selected policy.
+        append(
+            &mut log,
+            TrustAction::BindAttribute {
+                member: "founder-0".into(),
+                club: "club-0".into(),
+                kind: "contact".into(),
+                value: "office".into(),
+            },
+        );
+        assert!(matches!(
+            client.open_service(server.peer_id(), service).await,
+            Err(Error::Denied)
+        ));
+        append(
+            &mut log,
+            TrustAction::BindAttribute {
+                member: "founder-0".into(),
+                club: "club-0".into(),
+                kind: "badge".into(),
+                value: "staff-A".into(),
+            },
+        );
+        let mut stream = client
+            .open_service(server.peer_id(), service)
+            .await
+            .unwrap();
+        let mut accepted = incoming.recv().await.unwrap();
+        let claims: TrustAdmission =
+            serde_json::from_slice(accepted.claims.as_ref().unwrap()).unwrap();
+        assert_eq!(claims.member, "founder-0");
+        assert_eq!(
+            claims.attributes,
+            [
+                ("badge".into(), "staff-A".into()),
+                ("contact".into(), "office".into())
+            ]
+            .into()
+        );
+        stream.write_all(b"A").await.unwrap();
+        stream.flush().await.unwrap();
+        let mut byte = [0];
+        accepted.stream.read_exact(&mut byte).await.unwrap();
+        assert_eq!(byte, *b"A");
+        append(
+            &mut log,
+            TrustAction::UnbindAttribute {
+                member: "founder-0".into(),
+                kind: "badge".into(),
+            },
+        );
+        assert!(accepted.stream.read(&mut byte).await.is_err());
+        assert!(matches!(
+            client.open_service(server.peer_id(), service).await,
+            Err(Error::Denied)
+        ));
+        assert_eq!(
+            log.state().attribute("founder-0", "contact"),
+            Some("office")
+        );
+        let checkpoint = log.state().checkpoint().clone();
+        drop(log);
+        let replay =
+            TrustLog::open_with_namespace(&path, &f.genesis, &pin, Namespace::jlucraft()).unwrap();
+        assert_eq!(replay.state().checkpoint(), &checkpoint);
+        assert_eq!(replay.state().attribute("founder-0", "badge"), None);
+        assert_eq!(
+            replay.state().attribute("founder-0", "contact"),
+            Some("office")
+        );
+        drop(accepted);
+        drop(stream);
+        client.shutdown().await.unwrap();
+        server.shutdown().await.unwrap();
+    })
+    .await
+    .unwrap();
+}

@@ -9,7 +9,6 @@ mod node;
 mod service;
 pub use access::AccessPolicy;
 pub use node::{
-    IncomingSession, Node, NodeConfig, RelayConfig, SessionPolicy, SessionStream,
-    game_profile_session,
+    IncomingSession, Node, NodeConfig, RelayConfig, SessionPolicy, SessionStream, attribute_session,
 };
 pub use service::{Service, ServiceId};

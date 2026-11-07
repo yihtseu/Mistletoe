@@ -17,16 +17,14 @@ pub struct Field {
     pub kind: FieldKind,
     pub optional: bool,
     pub generated: bool,
-    pub choices: Vec<&'static str>,
 }
 #[derive(Clone, Copy, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FieldKind {
     Text,
     Peer,
-    Profile,
     Number,
-    Choices,
+    Identifiers,
     Chairs,
 }
 
@@ -50,10 +48,15 @@ fn templates() -> Vec<TrustAction> {
             member: empty(),
             device: empty(),
         },
-        TrustAction::BindGameProfile {
+        TrustAction::BindAttribute {
             member: empty(),
             club: empty(),
-            profile: empty(),
+            kind: empty(),
+            value: empty(),
+        },
+        TrustAction::UnbindAttribute {
+            member: empty(),
+            kind: empty(),
         },
         TrustAction::RevokeDevice {
             member: empty(),
@@ -117,16 +120,10 @@ fn form(value: &Value) -> Result<ActionForm> {
                         "id"
                     )
             ),
-            choices: if name == "evidence" {
-                vec!["institutional_email", "game_profile"]
-            } else {
-                vec![]
-            },
             kind: match name.as_str() {
                 "device" | "audience" => FieldKind::Peer,
-                "profile" => FieldKind::Profile,
                 _ if value.is_number() => FieldKind::Number,
-                _ if value.is_array() => FieldKind::Choices,
+                _ if value.is_array() => FieldKind::Identifiers,
                 _ if value.is_object() => FieldKind::Chairs,
                 _ => FieldKind::Text,
             },
@@ -155,7 +152,7 @@ pub fn build_action(action: &str, fields: Map<String, Value>) -> Result<TrustAct
     for field in form.fields {
         let input = fields.get(&field.name).cloned().unwrap_or(Value::Null);
         let input = match field.kind {
-            FieldKind::Text | FieldKind::Peer | FieldKind::Profile => {
+            FieldKind::Text | FieldKind::Peer => {
                 let text = if input.is_null() && field.optional {
                     ""
                 } else {
@@ -170,12 +167,8 @@ pub fn build_action(action: &str, fields: Map<String, Value>) -> Result<TrustAct
                     Value::Null
                 } else {
                     validate_identifier(text)?;
-                    match field.kind {
-                        FieldKind::Peer => {
-                            text.parse::<PeerId>().map_err(Error::protocol)?;
-                        }
-                        FieldKind::Profile => crate::protocol::validate_game_profile(text)?,
-                        _ => {}
+                    if let FieldKind::Peer = field.kind {
+                        text.parse::<PeerId>().map_err(Error::protocol)?;
                     }
                     Value::String(text.into())
                 }
@@ -187,15 +180,16 @@ pub fn build_action(action: &str, fields: Map<String, Value>) -> Result<TrustAct
                 }
                 number.into()
             }
-            FieldKind::Choices => {
+            FieldKind::Identifiers => {
                 let values = input.as_array().ok_or(Error::Denied)?;
                 if values.is_empty() {
                     return Err(Error::Denied);
                 }
-                let mut choices = BTreeSet::new();
+                let mut identifiers = BTreeSet::new();
                 for value in values {
                     let text = value.as_str().ok_or(Error::Denied)?;
-                    if !field.choices.contains(&text) || !choices.insert(text) {
+                    validate_identifier(text)?;
+                    if !identifiers.insert(text) {
                         return Err(Error::Denied);
                     }
                 }

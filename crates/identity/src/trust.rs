@@ -77,8 +77,7 @@ pub struct TrustState {
     revoked_devices: BTreeSet<String>,
     memberships: BTreeSet<(String, String)>,
     revoked_memberships: BTreeSet<(String, String)>,
-    // Game extension facts retained here to preserve replay and serialized state hashes.
-    profiles: BTreeMap<String, String>,
+    attributes: BTreeMap<String, BTreeMap<String, String>>,
     chair_epoch: u64,
     successions: BTreeMap<String, Succession>,
     chairs: BTreeMap<String, String>,
@@ -123,7 +122,7 @@ impl TrustState {
             memberships: BTreeSet::new(),
             revoked_memberships: BTreeSet::new(),
             chairs: BTreeMap::new(),
-            profiles: BTreeMap::new(),
+            attributes: BTreeMap::new(),
             chair_epoch: 0,
             successions: BTreeMap::new(),
             quorum: genesis.quorum,
@@ -176,10 +175,12 @@ impl TrustState {
             .map(|(_, c)| c.clone())
             .collect()
     }
-    /// Game extension binding, independent of generic membership and permissions.
-    /// Retained for existing game consumers; transport policies may opt out of using it.
-    pub fn profile(&self, member: &str) -> Option<&str> {
-        self.profiles.get(member).map(String::as_str)
+    /// Consumer-defined attributes currently bound to a member.
+    pub fn attributes(&self, member: &str) -> BTreeMap<String, String> {
+        self.attributes.get(member).cloned().unwrap_or_default()
+    }
+    pub fn attribute(&self, member: &str, kind: &str) -> Option<&str> {
+        self.attributes.get(member)?.get(kind).map(String::as_str)
     }
     pub fn members(&self) -> &BTreeMap<String, BTreeSet<String>> {
         &self.members
@@ -353,32 +354,51 @@ impl TrustState {
                     }
                 }
             }
-            TrustAction::BindGameProfile {
+            TrustAction::BindAttribute {
                 member,
                 club,
-                profile,
+                kind,
+                value,
             } => {
-                // Game extension validation. Keep the protocol validator and action layout
-                // unchanged so historical signatures and replay hashes remain valid.
+                identifier(member)?;
+                identifier(club)?;
+                identifier(kind)?;
+                identifier(value)?;
                 if !(self.chair(club, signers)
                     || self.verifiers.values().any(|v| {
                         !v.revoked
                             && v.club == *club
-                            && v.evidence.contains("game_profile")
+                            && v.evidence.contains(kind)
                             && signers.contains(&v.device)
                             && !self.revoked_devices.contains(&v.device)
                     }))
                     || !self.signed_member(member, signers)
                     || !self.is_member(member, club)
-                    || protocol::validate_game_profile(profile).is_err()
                     || self
-                        .profiles
+                        .attributes
                         .iter()
-                        .any(|(m, p)| m != member && p == profile)
+                        .any(|(m, attributes)| m != member && attributes.get(kind) == Some(value))
                 {
                     return Err(Error::Denied);
                 }
-                self.profiles.insert(member.clone(), profile.clone());
+                self.attributes
+                    .entry(member.clone())
+                    .or_default()
+                    .insert(kind.clone(), value.clone());
+            }
+            TrustAction::UnbindAttribute { member, kind } => {
+                identifier(member)?;
+                identifier(kind)?;
+                if self.attribute(member, kind).is_none()
+                    || !(self.signed_member(member, signers) || self.recovery(member, signers))
+                {
+                    return Err(Error::Denied);
+                }
+                let attributes = self.attributes.get_mut(member).ok_or(Error::Denied)?;
+                attributes.remove(kind);
+                if attributes.is_empty() {
+                    self.attributes.remove(member);
+                }
             }
             TrustAction::BindDevice { member, device } => {
                 if !self.members.contains_key(member)

@@ -23,7 +23,7 @@ fn genesis(key: &Identity) -> TrustGenesis {
 fn every_administrative_protocol_action_has_a_native_form_and_builds_without_json_authoring() {
     let peer = Identity::generate().peer_id().to_string();
     let forms = management::forms().unwrap();
-    assert_eq!(forms.len(), 14);
+    assert_eq!(forms.len(), 15);
     for form in forms {
         let mut fields = serde_json::Map::new();
         for field in form.fields {
@@ -32,9 +32,8 @@ fn every_administrative_protocol_action_has_a_native_form_and_builds_without_jso
                 match field.kind {
                     FieldKind::Text => json!("value"),
                     FieldKind::Peer => json!(peer),
-                    FieldKind::Profile => json!("a".repeat(32)),
                     FieldKind::Number => json!(1),
-                    FieldKind::Choices => json!(["institutional_email", "game_profile"]),
+                    FieldKind::Identifiers => json!(["contact", "badge"]),
                     FieldKind::Chairs => json!({"school":"member"}),
                 },
             );
@@ -82,7 +81,7 @@ fn forms_reject_undeclared_fields_bad_keys_and_invalid_quorum() {
         ),
         (
             "authorize_verifier",
-            json!({"id":"v","club":"c","device":Identity::generate().peer_id().to_string(),"evidence":["manual"]}),
+            json!({"id":"v","club":"c","device":Identity::generate().peer_id().to_string(),"evidence":["bad\nkind"]}),
         ),
     ] {
         assert!(
@@ -292,4 +291,76 @@ async fn local_inspection_verifies_cached_history_without_contacting_a_source() 
     .unwrap();
     assert_eq!(state["checkpoint"]["genesis"], pin);
     assert_eq!(state["checkpoint"]["sequence"], 0);
+}
+
+#[test]
+fn attribute_forms_accept_consumer_kinds_values_and_evidence() {
+    let fields =
+        json!({"member":"person","club":"school","kind":"contact","value":"Staff@Example.org"});
+    let action =
+        management::build_action("bind_attribute", fields.as_object().unwrap().clone()).unwrap();
+    assert_eq!(
+        serde_json::to_value(action).unwrap(),
+        json!({
+            "type":"bind_attribute","member":"person","club":"school","kind":"contact","value":"Staff@Example.org"
+        })
+    );
+    let unbind = management::build_action(
+        "unbind_attribute",
+        json!({"member":"person","kind":"contact"})
+            .as_object()
+            .unwrap()
+            .clone(),
+    )
+    .unwrap();
+    assert_eq!(
+        serde_json::to_value(unbind).unwrap(),
+        json!({"type":"unbind_attribute","member":"person","kind":"contact"})
+    );
+    let peer = Identity::generate().peer_id().to_string();
+    let evidence =
+        |values: Value| json!({"id":"v","club":"school","device":peer,"evidence":values});
+    let fields = evidence(json!(["contact", "badge"]));
+    assert!(
+        management::build_action("authorize_verifier", fields.as_object().unwrap().clone()).is_ok()
+    );
+    for values in [
+        json!([]),
+        json!(["badge", "badge"]),
+        json!([""]),
+        json!(["bad\nkind"]),
+    ] {
+        assert!(
+            management::build_action(
+                "authorize_verifier",
+                evidence(values).as_object().unwrap().clone()
+            )
+            .is_err()
+        );
+    }
+    for field in ["member", "club", "kind", "value"] {
+        let mut invalid =
+            json!({"member":"person","club":"school","kind":"contact","value":"staff"});
+        invalid[field] = " ".into();
+        assert!(
+            management::build_action("bind_attribute", invalid.as_object().unwrap().clone())
+                .is_err()
+        );
+    }
+    let admission = protocol::TrustAdmission {
+        member: "person".into(),
+        clubs: ["school".into()].into(),
+        attributes: [("contact".into(), "Staff@Example.org".into())].into(),
+    };
+    let value = serde_json::to_value(admission).unwrap();
+    assert_eq!(
+        value,
+        json!({"member":"person","clubs":["school"],"attributes":{"contact":"Staff@Example.org"}})
+    );
+    assert_eq!(
+        serde_json::from_value::<protocol::TrustAdmission>(value)
+            .unwrap()
+            .attributes["contact"],
+        "Staff@Example.org"
+    );
 }

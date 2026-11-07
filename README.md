@@ -193,6 +193,21 @@ errors. `require_quorum` additionally requires the current distinct chair quorum
 for any action. Other actions retain their existing authorization rules.
 Builders read no storage, environment, or global state.
 
+Identity attributes use `TrustAction::BindAttribute { member, club, kind, value }`
+and `UnbindAttribute { member, kind }`, serialized as `bind_attribute` and
+`unbind_attribute`. Consumers define kinds and any domain-specific value format.
+Core validates identifiers and enforces global value uniqueness within each kind.
+Binding requires current membership in the specified club, the member's signature,
+and either that club's chair or an active verifier whose evidence includes the
+exact kind. Unbinding requires an existing binding and the member's signature or
+the current chair recovery quorum, as with device revocation. Unbinding releases
+the value for reuse. `TrustState::attribute(member, kind)` reads one value;
+`attributes(member)` returns all current values. Management forms expose kind and
+value as generic text and expose verifier evidence as an `identifiers` list with
+no built-in choices.
+These actions replace the previous domain-specific binding schema; existing
+signed histories need a consumer-owned migration before replay with this version.
+
 The following example is compiled as a `federation` doctest directly from this
 README. It creates two identities, constructs a pinned root, starts two nodes,
 registers a service and grants permission through signed identity records,
@@ -304,11 +319,13 @@ also invalidates it. No background task renews authorization freshness.
 The session policy is an optional `Arc<dyn Fn(&TrustState, &str) -> Option<String>
 + Send + Sync>` and can capture application configuration. Its default is `None`.
 `NodeConfig::new(namespace)` also defaults to `session_policy: None`. Hosts must
-select any extension policy; the library does not bind sessions to
-game profiles by default. To retain game profile binding and close sessions when
-the profile changes, set `session_policy: Some(Arc::new(game_profile_session))`
-on `NodeConfig`, or on the assembly `Config` when using `Federation`. The public
-`game_profile_session` function is available from both `node` and `federation`.
+select any attribute policy; the library does not require attributes by default.
+Set `session_policy: Some(attribute_session("badge"))` on `NodeConfig`, or on the
+assembly `Config` when using `Federation`, to require that kind for trusted business
+sessions. Missing bindings deny admission; changing or unbinding the selected
+attribute closes existing sessions. Other kinds do not affect that policy.
+The public `attribute_session(kind)` factory is available from both `node` and
+`federation`. Admission claims carry the member's `attributes` map.
 Live trust, membership, device revocation, and freshness checks still apply
 without an extension policy.
 `config.access` defaults to `AccessPolicy::Deny` for `publish_service` business
