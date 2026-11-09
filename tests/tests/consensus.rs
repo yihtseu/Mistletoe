@@ -13,8 +13,7 @@ async fn snapshots_replay_complete_signed_history_and_reject_modified_state_or_m
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("raft");
     let mut store =
-        Store::open_with_namespace(&path, genesis.clone(), protocol::Namespace::jlucraft())
-            .unwrap();
+        Store::open_with_namespace(&path, genesis.clone(), protocol::Namespace::builtin()).unwrap();
     let cluster = store.cluster_id().await;
     let command = SignedCommand::sign_with_namespace(
         &key,
@@ -31,7 +30,7 @@ async fn snapshots_replay_complete_signed_history_and_reject_modified_state_or_m
                 },
             },
         },
-        &protocol::Namespace::jlucraft(),
+        &protocol::Namespace::builtin(),
     )
     .unwrap();
     let result = store
@@ -51,7 +50,7 @@ async fn snapshots_replay_complete_signed_history_and_reject_modified_state_or_m
     let mut replica = Store::open_with_namespace(
         &dir.path().join("replica"),
         genesis.clone(),
-        protocol::Namespace::jlucraft(),
+        protocol::Namespace::builtin(),
     )
     .unwrap();
     replica
@@ -75,15 +74,14 @@ async fn snapshots_replay_complete_signed_history_and_reject_modified_state_or_m
     let expected = store.state().await;
     drop(store);
     let reopened =
-        Store::open_with_namespace(&path, genesis.clone(), protocol::Namespace::jlucraft())
-            .unwrap();
+        Store::open_with_namespace(&path, genesis.clone(), protocol::Namespace::builtin()).unwrap();
     assert_eq!(reopened.state().await, expected);
     drop(reopened);
     let mut disk: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     disk["machine"].as_object_mut().unwrap().remove("audit");
     std::fs::write(&path, serde_json::to_vec(&disk).unwrap()).unwrap();
-    assert!(Store::open_with_namespace(&path, genesis, protocol::Namespace::jlucraft()).is_err());
+    assert!(Store::open_with_namespace(&path, genesis, protocol::Namespace::builtin()).is_err());
 }
 
 #[test]

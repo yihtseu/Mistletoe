@@ -16,7 +16,7 @@ pub struct Identities {
 }
 impl Identities {
     pub fn new(members: &[(&Identity, &str, &str)], admin: &str) -> Self {
-        Self::new_with_namespace(members, admin, authority::protocol::Namespace::jlucraft())
+        Self::new_with_namespace(members, admin, authority::protocol::Namespace::builtin())
     }
     pub fn new_with_namespace(
         members: &[(&Identity, &str, &str)],

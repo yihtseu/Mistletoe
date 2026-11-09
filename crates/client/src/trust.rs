@@ -277,7 +277,7 @@ where
     history_since_with_namespace(
         genesis_hash,
         checkpoint,
-        &protocol::Namespace::jlucraft(),
+        &protocol::Namespace::builtin(),
         fetch,
     )
     .await
@@ -354,7 +354,7 @@ mod history_tests {
     fn history() -> (TrustGenesis, String, Vec<TrustRecord>, Vec<TrustCheckpoint>) {
         let root = Identity::generate();
         let genesis = TrustGenesis {
-            namespace: protocol::Namespace::jlucraft(),
+            namespace: protocol::Namespace::builtin(),
             quorum: 1,
             founders: vec![TrustFounder {
                 member: "chair".into(),

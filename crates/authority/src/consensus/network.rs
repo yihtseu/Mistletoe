@@ -434,7 +434,7 @@ mod clock_network_tests {
             let dir = tempfile::tempdir()?;
             let admin = Identity::generate();
             let roots = crate::protocol::TrustGenesis {
-                namespace: protocol::Namespace::jlucraft(),
+                namespace: protocol::Namespace::builtin(),
                 quorum: 1,
                 founders: vec![crate::protocol::TrustFounder {
                     member: "chair".into(),
@@ -447,7 +447,7 @@ mod clock_network_tests {
                 &dir.path().join("identity"),
                 &roots,
                 &pin,
-                protocol::Namespace::jlucraft(),
+                protocol::Namespace::builtin(),
             )?;
             log.mark_current()?;
             let view = log.view(Duration::from_secs(60))?;
@@ -465,7 +465,7 @@ mod clock_network_tests {
                 nodes.push(Arc::new(
                     Node::start(
                         Identity::generate(),
-                        NodeConfig::new(protocol::Namespace::jlucraft()),
+                        NodeConfig::new(protocol::Namespace::builtin()),
                     )
                     .await?,
                 ));

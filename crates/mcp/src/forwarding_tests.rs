@@ -101,7 +101,7 @@ fn injected_journal_mapping_preserves_pin_envelope_command_and_history() {
         Arc::new(TestAudience {
             target: AudienceTarget {
                 peer: target.peer.clone(),
-                service: Namespace::jlucraft().governance_protocol(),
+                service: Namespace::builtin().governance_protocol(),
                 route: Route::Journal(target),
             },
             tools: vec!["read_records".into(), "write_record".into()],
@@ -124,7 +124,7 @@ fn injected_journal_mapping_preserves_pin_envelope_command_and_history() {
         },
         history: TrustHistory {
             genesis: protocol::TrustGenesis {
-                namespace: Namespace::jlucraft(),
+                namespace: Namespace::builtin(),
                 founders: vec![],
                 quorum: 0,
             },

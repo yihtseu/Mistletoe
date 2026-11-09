@@ -9,7 +9,7 @@ async fn service_discovery_through_seed_then_authenticated_directory()
         Identity::generate(),
         NodeConfig {
             discovery_server: true,
-            ..NodeConfig::new(protocol::Namespace::jlucraft())
+            ..NodeConfig::new(protocol::Namespace::builtin())
         },
     )
     .await?;
@@ -18,7 +18,7 @@ async fn service_discovery_through_seed_then_authenticated_directory()
         NodeConfig {
             discovery_server: true,
             bootstrap: seed.addresses(),
-            ..NodeConfig::new(protocol::Namespace::jlucraft())
+            ..NodeConfig::new(protocol::Namespace::builtin())
         },
     )
     .await?;
@@ -26,7 +26,7 @@ async fn service_discovery_through_seed_then_authenticated_directory()
         Identity::generate(),
         NodeConfig {
             bootstrap: seed.addresses(),
-            ..NodeConfig::new(protocol::Namespace::jlucraft())
+            ..NodeConfig::new(protocol::Namespace::builtin())
         },
     )
     .await?;

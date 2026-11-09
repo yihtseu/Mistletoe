@@ -30,7 +30,9 @@ pub(crate) const fn valid_organization(o: &str) -> bool {
     true
 }
 impl Namespace {
-    pub fn jlucraft() -> Self {
+    /// Returns the compile-time default organization namespace selected by
+    /// `UNION_ORGANIZATION` (default: `jlucraft`), with wire and signing versions 1.
+    pub fn builtin() -> Self {
         Self {
             organization: DEFAULT_ORGANIZATION.into(),
             wire_version: 1,
@@ -175,7 +177,7 @@ mod tests {
     use super::*;
     #[test]
     fn builtin_namespace_matches_default_constants() {
-        let n = Namespace::jlucraft();
+        let n = Namespace::builtin();
         assert_eq!(
             n.mcp_service_name(),
             format!("{DEFAULT_ORGANIZATION}-control")
@@ -291,7 +293,7 @@ mod tests {
 
     #[test]
     fn wire_version_changes_protocols_and_kad_keys_but_not_signing_domains() {
-        let first = Namespace::jlucraft();
+        let first = Namespace::builtin();
         let next = Namespace::new(DEFAULT_ORGANIZATION, 2).unwrap();
         for protocol in [
             DIRECTORY_PROTOCOL,
@@ -357,7 +359,7 @@ mod tests {
         for organization in ["a", "acme-01", &"a".repeat(MAX_ORGANIZATION_BYTES)] {
             Namespace::new(organization, 1).unwrap();
         }
-        let mut namespace = Namespace::jlucraft();
+        let mut namespace = Namespace::builtin();
         namespace.wire_version = 0;
         assert!(namespace.validate().is_err());
         namespace.wire_version = 1;

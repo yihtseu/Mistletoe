@@ -1125,7 +1125,7 @@ mod session_policy_tests {
         async fn new(any: bool) -> Self {
             let key = Identity::generate();
             let genesis = TrustGenesis {
-                namespace: protocol::Namespace::jlucraft(),
+                namespace: protocol::Namespace::builtin(),
                 quorum: 1,
                 founders: vec![TrustFounder {
                     member: "member".into(),
@@ -1141,7 +1141,7 @@ mod session_policy_tests {
                 &directory.0.join("identity.jsonl"),
                 &genesis,
                 &TrustState::genesis_digest(&genesis).unwrap(),
-                protocol::Namespace::jlucraft(),
+                protocol::Namespace::builtin(),
             )
             .unwrap();
             log.mark_current().unwrap();
@@ -1189,7 +1189,7 @@ mod session_policy_tests {
 
         fn append(&mut self, action: TrustAction) {
             let mut record = self.log.state().draft(action);
-            trust::sign_with_namespace(&mut record, &self.key, &protocol::Namespace::jlucraft())
+            trust::sign_with_namespace(&mut record, &self.key, &protocol::Namespace::builtin())
                 .unwrap();
             self.log.append(record).unwrap();
         }
@@ -1245,7 +1245,7 @@ mod session_policy_tests {
     #[test]
     fn new_node_config_has_no_session_policy() {
         assert!(
-            NodeConfig::new(protocol::Namespace::jlucraft())
+            NodeConfig::new(protocol::Namespace::builtin())
                 .session_policy
                 .is_none()
         );
@@ -1318,9 +1318,9 @@ mod session_policy_tests {
             evidence: "manual".into(),
             verifier: None,
         });
-        trust::sign_with_namespace(&mut record, &fixture.key, &protocol::Namespace::jlucraft())
+        trust::sign_with_namespace(&mut record, &fixture.key, &protocol::Namespace::builtin())
             .unwrap();
-        trust::sign_with_namespace(&mut record, &other, &protocol::Namespace::jlucraft()).unwrap();
+        trust::sign_with_namespace(&mut record, &other, &protocol::Namespace::builtin()).unwrap();
         fixture.log.append(record).unwrap();
         // Generic authorization still permits the caller, but the injected binding changes.
         let services = fixture.catalog.read().await;

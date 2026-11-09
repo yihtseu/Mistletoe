@@ -52,7 +52,7 @@ impl<T> Fixture<T> {
     fn with_audience(capacity: usize, audience: Arc<dyn Audience<T>>) -> Self {
         let signer = Identity::generate();
         let config = Config {
-            namespace: Namespace::jlucraft(),
+            namespace: Namespace::builtin(),
             relay_peer: Identity::generate().peer_id().to_string(),
             principals: vec![Principal {
                 peer: signer.peer_id().to_string(),
@@ -213,7 +213,7 @@ fn wrong_audience_is_forbidden_without_consuming_nonce() {
         }
         assert_eq!(
             f.verify(
-                envelope::sign_with_namespace(claims, &f.signer, &protocol::Namespace::jlucraft())
+                envelope::sign_with_namespace(claims, &f.signer, &protocol::Namespace::builtin())
                     .unwrap(),
                 &body
             )

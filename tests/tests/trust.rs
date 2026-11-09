@@ -320,7 +320,7 @@ impl Fixture {
     fn new() -> Self {
         let roots: Vec<_> = (0..3).map(|_| Identity::generate()).collect();
         let genesis = TrustGenesis {
-            namespace: protocol::Namespace::jlucraft(),
+            namespace: protocol::Namespace::builtin(),
             quorum: 2,
             founders: roots
                 .iter()
@@ -343,7 +343,7 @@ impl Fixture {
     fn record(&self, action: TrustAction, keys: &[&Identity]) -> TrustRecord {
         let mut r = self.state.draft(action);
         for k in keys {
-            trust::sign_with_namespace(&mut r, k, &protocol::Namespace::jlucraft()).unwrap();
+            trust::sign_with_namespace(&mut r, k, &protocol::Namespace::builtin()).unwrap();
         }
         r
     }
@@ -586,7 +586,7 @@ fn durable_prefix_rejects_rollback_fork_and_partial_tail() {
     let path = dir.path().join("identity.jsonl");
     let pin = f.state.checkpoint().genesis.clone();
     let mut log =
-        TrustLog::open_with_namespace(&path, &f.genesis, &pin, protocol::Namespace::jlucraft())
+        TrustLog::open_with_namespace(&path, &f.genesis, &pin, protocol::Namespace::builtin())
             .unwrap();
     let view = log.view(Duration::from_secs(60)).unwrap();
     assert!(view.state().is_err());
@@ -607,24 +607,24 @@ fn durable_prefix_rejects_rollback_fork_and_partial_tail() {
     drop(log);
     assert!(view.state().is_err());
     let log =
-        TrustLog::open_with_namespace(&path, &f.genesis, &pin, protocol::Namespace::jlucraft())
+        TrustLog::open_with_namespace(&path, &f.genesis, &pin, protocol::Namespace::builtin())
             .unwrap();
     assert_eq!(log.state().checkpoint(), &checkpoint);
     assert_eq!(serde_json::to_vec(log.state()).unwrap(), state);
     drop(log);
     std::fs::write(&path, b"").unwrap();
     assert!(
-        TrustLog::open_with_namespace(&path, &f.genesis, &pin, protocol::Namespace::jlucraft())
+        TrustLog::open_with_namespace(&path, &f.genesis, &pin, protocol::Namespace::builtin())
             .is_err()
     );
     std::fs::write(&path, &bytes[..bytes.len() - 1]).unwrap();
     assert!(
-        TrustLog::open_with_namespace(&path, &f.genesis, &pin, protocol::Namespace::jlucraft())
+        TrustLog::open_with_namespace(&path, &f.genesis, &pin, protocol::Namespace::builtin())
             .is_err()
     );
     std::fs::write(&path, &bytes).unwrap();
     let log =
-        TrustLog::open_with_namespace(&path, &f.genesis, &pin, protocol::Namespace::jlucraft())
+        TrustLog::open_with_namespace(&path, &f.genesis, &pin, protocol::Namespace::builtin())
             .unwrap();
     assert!(
         log.page(&TrustCheckpoint {
@@ -648,7 +648,7 @@ fn business_history_replays_identity_at_action_time() {
         &dir.path().join("identity.jsonl"),
         &f.genesis,
         &f.state.checkpoint().genesis,
-        protocol::Namespace::jlucraft(),
+        protocol::Namespace::builtin(),
     )
     .unwrap();
     let actions = [
@@ -686,7 +686,7 @@ fn business_history_replays_identity_at_action_time() {
     let genesis = State::<EmptyDomain>::new(binding).unwrap();
     let path = dir.path().join("business.json");
     let mut business =
-        Journal::open_with_namespace(&path, genesis.clone(), protocol::Namespace::jlucraft())
+        Journal::open_with_namespace(&path, genesis.clone(), protocol::Namespace::builtin())
             .unwrap();
     let command = SignedCommand::sign_with_namespace::<EmptyDomain>(
         &phone,
@@ -703,7 +703,7 @@ fn business_history_replays_identity_at_action_time() {
                 },
             },
         },
-        &protocol::Namespace::jlucraft(),
+        &protocol::Namespace::builtin(),
     )
     .unwrap();
     business
@@ -739,7 +739,7 @@ fn business_history_replays_identity_at_action_time() {
                 },
             },
         },
-        &protocol::Namespace::jlucraft(),
+        &protocol::Namespace::builtin(),
     )
     .unwrap();
     business
@@ -782,7 +782,7 @@ fn business_history_replays_identity_at_action_time() {
                 },
             },
         },
-        &protocol::Namespace::jlucraft(),
+        &protocol::Namespace::builtin(),
     )
     .unwrap();
     assert!(
@@ -800,7 +800,7 @@ fn business_history_replays_identity_at_action_time() {
     let expected = business.state().clone();
     drop(business);
     let replay =
-        Journal::open_with_namespace(&path, genesis, protocol::Namespace::jlucraft()).unwrap();
+        Journal::open_with_namespace(&path, genesis, protocol::Namespace::builtin()).unwrap();
     assert_eq!(replay.state(), &expected);
     assert!(
         !replay
@@ -823,7 +823,7 @@ async fn network_sync_and_live_permission_revocation_use_one_identity_log() {
         &dir.path().join("source.jsonl"),
         &f.genesis,
         &f.state.checkpoint().genesis,
-        protocol::Namespace::jlucraft(),
+        protocol::Namespace::builtin(),
     )
     .unwrap();
     for action in [
@@ -855,7 +855,7 @@ async fn network_sync_and_live_permission_revocation_use_one_identity_log() {
     let log = Arc::new(Mutex::new(log));
     let mut server = node::Node::start(
         host_key,
-        node::NodeConfig::new(protocol::Namespace::jlucraft()),
+        node::NodeConfig::new(protocol::Namespace::builtin()),
     )
     .await
     .unwrap();
@@ -880,7 +880,7 @@ async fn network_sync_and_live_permission_revocation_use_one_identity_log() {
         })
         .await
         .unwrap();
-    let client = node::Node::start(user, node::NodeConfig::new(protocol::Namespace::jlucraft()))
+    let client = node::Node::start(user, node::NodeConfig::new(protocol::Namespace::builtin()))
         .await
         .unwrap();
     client.dial(server.addresses()[0].clone()).await.unwrap();
@@ -889,7 +889,7 @@ async fn network_sync_and_live_permission_revocation_use_one_identity_log() {
             &dir.path().join("cache.jsonl"),
             &f.genesis,
             &f.state.checkpoint().genesis,
-            protocol::Namespace::jlucraft(),
+            protocol::Namespace::builtin(),
         )
         .unwrap(),
     );
@@ -1207,13 +1207,13 @@ fn genesis_rejects_an_empty_duplicate_or_unpinned_founder_roster() {
     };
     let pinned = |genesis: &TrustGenesis| TrustState::genesis_digest(genesis).unwrap();
     let empty = TrustGenesis {
-        namespace: protocol::Namespace::jlucraft(),
+        namespace: protocol::Namespace::builtin(),
         quorum: 1,
         founders: vec![],
     };
     assert!(TrustState::new(&empty, &pinned(&empty)).is_err());
     let duplicate_club = TrustGenesis {
-        namespace: protocol::Namespace::jlucraft(),
+        namespace: protocol::Namespace::builtin(),
         quorum: 1,
         founders: vec![
             founder("first", "club-0", &first),
@@ -1222,13 +1222,13 @@ fn genesis_rejects_an_empty_duplicate_or_unpinned_founder_roster() {
     };
     assert!(TrustState::new(&duplicate_club, &pinned(&duplicate_club)).is_err());
     let invalid_club = TrustGenesis {
-        namespace: protocol::Namespace::jlucraft(),
+        namespace: protocol::Namespace::builtin(),
         quorum: 1,
         founders: vec![founder("first", "", &first)],
     };
     assert!(TrustState::new(&invalid_club, &pinned(&invalid_club)).is_err());
     let weak_quorum = TrustGenesis {
-        namespace: protocol::Namespace::jlucraft(),
+        namespace: protocol::Namespace::builtin(),
         quorum: 1,
         founders: vec![
             founder("first", "club-0", &first),
@@ -1238,7 +1238,7 @@ fn genesis_rejects_an_empty_duplicate_or_unpinned_founder_roster() {
     };
     assert!(TrustState::new(&weak_quorum, &pinned(&weak_quorum)).is_err());
     let valid = TrustGenesis {
-        namespace: protocol::Namespace::jlucraft(),
+        namespace: protocol::Namespace::builtin(),
         quorum: 2,
         founders: vec![
             founder("first", "club-0", &first),
@@ -1297,7 +1297,7 @@ async fn replicated_business_replays_signatures_across_failover_and_revocation()
         &dir.path().join("identity"),
         &f.genesis,
         &f.state.checkpoint().genesis,
-        protocol::Namespace::jlucraft(),
+        protocol::Namespace::builtin(),
     )
     .unwrap();
     for action in [
@@ -1330,7 +1330,7 @@ async fn replicated_business_replays_signatures_across_failover_and_revocation()
     let mut nodes = Vec::new();
     for key in [host.clone(), Identity::generate(), Identity::generate()] {
         nodes.push(Arc::new(
-            Node::start(key, NodeConfig::new(protocol::Namespace::jlucraft()))
+            Node::start(key, NodeConfig::new(protocol::Namespace::builtin()))
                 .await
                 .unwrap(),
         ));
@@ -1392,7 +1392,7 @@ async fn replicated_business_replays_signatures_across_failover_and_revocation()
     assert!(leader.response(old.peer_id()).await.is_err());
     let phone_node = Node::start(
         phone.clone(),
-        NodeConfig::new(protocol::Namespace::jlucraft()),
+        NodeConfig::new(protocol::Namespace::builtin()),
     )
     .await
     .unwrap();
@@ -1497,7 +1497,7 @@ async fn replicated_business_replays_signatures_across_failover_and_revocation()
         let reopened = Store::open_with_namespace(
             &dir.path().join(format!("raft-{i}")),
             Cluster::genesis(genesis.clone(), &peers).unwrap(),
-            protocol::Namespace::jlucraft(),
+            protocol::Namespace::builtin(),
         )
         .unwrap();
         assert_eq!(
@@ -1696,7 +1696,7 @@ fn attribute_verifiers_require_matching_live_evidence_and_club() {
         revoked.apply(&{
             let mut record = revoked.draft(action.clone());
             for key in [&person, &verifier] {
-                trust::sign_with_namespace(&mut record, key, &Namespace::jlucraft()).unwrap();
+                trust::sign_with_namespace(&mut record, key, &Namespace::builtin()).unwrap();
             }
             record
         }),
@@ -1761,7 +1761,7 @@ async fn attribute_sessions_deny_missing_bindings_and_close_after_unbinding() {
         let path = dir.path().join("attributes.jsonl");
         let pin = f.state.checkpoint().genesis.clone();
         let mut log =
-            TrustLog::open_with_namespace(&path, &f.genesis, &pin, Namespace::jlucraft()).unwrap();
+            TrustLog::open_with_namespace(&path, &f.genesis, &pin, Namespace::builtin()).unwrap();
         log.mark_current().unwrap();
         let view = log.view(Duration::from_secs(60)).unwrap();
         let mut server = node::Node::start(
@@ -1769,7 +1769,7 @@ async fn attribute_sessions_deny_missing_bindings_and_close_after_unbinding() {
             node::NodeConfig {
                 listen: vec!["/ip4/127.0.0.1/udp/0/quic-v1".parse().unwrap()],
                 session_policy: Some(node::attribute_session("badge")),
-                ..node::NodeConfig::new(Namespace::jlucraft())
+                ..node::NodeConfig::new(Namespace::builtin())
             },
         )
         .await
@@ -1794,7 +1794,7 @@ async fn attribute_sessions_deny_missing_bindings_and_close_after_unbinding() {
             .unwrap();
         let client = node::Node::start(
             f.roots[0].clone(),
-            node::NodeConfig::new(Namespace::jlucraft()),
+            node::NodeConfig::new(Namespace::builtin()),
         )
         .await
         .unwrap();
@@ -1805,7 +1805,7 @@ async fn attribute_sessions_deny_missing_bindings_and_close_after_unbinding() {
         ));
         let append = |log: &mut TrustLog, action| {
             let mut record = log.state().draft(action);
-            trust::sign_with_namespace(&mut record, &f.roots[0], &Namespace::jlucraft()).unwrap();
+            trust::sign_with_namespace(&mut record, &f.roots[0], &Namespace::builtin()).unwrap();
             log.append(record).unwrap();
         };
         // A different kind cannot satisfy the selected policy.
@@ -1871,7 +1871,7 @@ async fn attribute_sessions_deny_missing_bindings_and_close_after_unbinding() {
         let checkpoint = log.state().checkpoint().clone();
         drop(log);
         let replay =
-            TrustLog::open_with_namespace(&path, &f.genesis, &pin, Namespace::jlucraft()).unwrap();
+            TrustLog::open_with_namespace(&path, &f.genesis, &pin, Namespace::builtin()).unwrap();
         assert_eq!(replay.state().checkpoint(), &checkpoint);
         assert_eq!(replay.state().attribute("founder-0", "badge"), None);
         assert_eq!(

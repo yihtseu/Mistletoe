@@ -14,7 +14,7 @@ use tokio::sync::Mutex;
 async fn identity_genesis_discovery_round_trips_and_bypasses_the_stale_view_gate() {
     let roots: Vec<_> = (0..3).map(|_| Identity::generate()).collect();
     let genesis = TrustGenesis {
-        namespace: protocol::Namespace::jlucraft(),
+        namespace: protocol::Namespace::builtin(),
         quorum: 2,
         founders: roots
             .iter()
@@ -32,7 +32,7 @@ async fn identity_genesis_discovery_round_trips_and_bypasses_the_stale_view_gate
         &dir.path().join("identity.jsonl"),
         &genesis,
         &pin,
-        protocol::Namespace::jlucraft(),
+        protocol::Namespace::builtin(),
     )
     .unwrap();
     let checkpoint: TrustCheckpoint = log.state().checkpoint().clone();
@@ -43,7 +43,7 @@ async fn identity_genesis_discovery_round_trips_and_bypasses_the_stale_view_gate
     let server = Arc::new(
         Node::start(
             Identity::generate(),
-            NodeConfig::new(protocol::Namespace::jlucraft()),
+            NodeConfig::new(protocol::Namespace::builtin()),
         )
         .await
         .unwrap(),
@@ -56,7 +56,7 @@ async fn identity_genesis_discovery_round_trips_and_bypasses_the_stale_view_gate
     tokio::task::yield_now().await;
     let client = Node::start(
         Identity::generate(),
-        NodeConfig::new(protocol::Namespace::jlucraft()),
+        NodeConfig::new(protocol::Namespace::builtin()),
     )
     .await
     .unwrap();
@@ -104,12 +104,12 @@ async fn business_genesis_discovery_round_trips_and_rejects_binding_mismatch() {
         Journal::open_with_namespace(
             dir.path().join("journal"),
             expected.clone(),
-            protocol::Namespace::jlucraft(),
+            protocol::Namespace::builtin(),
         )
         .unwrap(),
     ));
     let server = Arc::new(
-        Node::start(admin, NodeConfig::new(protocol::Namespace::jlucraft()))
+        Node::start(admin, NodeConfig::new(protocol::Namespace::builtin()))
             .await
             .unwrap(),
     );
@@ -124,7 +124,7 @@ async fn business_genesis_discovery_round_trips_and_rejects_binding_mismatch() {
     tokio::task::yield_now().await;
     let client = Node::start(
         Identity::generate(),
-        NodeConfig::new(protocol::Namespace::jlucraft()),
+        NodeConfig::new(protocol::Namespace::builtin()),
     )
     .await
     .unwrap();
@@ -165,14 +165,14 @@ async fn business_genesis_discovery_round_trips_and_rejects_binding_mismatch() {
         Journal::open_with_namespace(
             dir.path().join("journal-mismatched"),
             State::<EmptyDomain>::new(bad_binding).unwrap(),
-            protocol::Namespace::jlucraft(),
+            protocol::Namespace::builtin(),
         )
         .unwrap(),
     ));
     let server = Arc::new(
         Node::start(
             Identity::generate(),
-            NodeConfig::new(protocol::Namespace::jlucraft()),
+            NodeConfig::new(protocol::Namespace::builtin()),
         )
         .await
         .unwrap(),

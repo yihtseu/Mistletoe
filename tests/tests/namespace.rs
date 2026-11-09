@@ -13,7 +13,7 @@ use std::time::Duration;
 fn genesis_namespace_is_covered_by_digest_and_is_the_only_identity_pin() {
     let root = Identity::generate();
     let genesis = protocol::TrustGenesis {
-        namespace: Namespace::jlucraft(),
+        namespace: Namespace::builtin(),
         founders: vec![protocol::TrustFounder {
             member: "chair".into(),
             club: "club".into(),
@@ -36,7 +36,7 @@ fn genesis_namespace_is_covered_by_digest_and_is_the_only_identity_pin() {
         Namespace::new(protocol::DEFAULT_ORGANIZATION, 2).unwrap(),
         Namespace {
             signing_version: 2,
-            ..Namespace::jlucraft()
+            ..Namespace::builtin()
         },
     ] {
         let mut other = genesis.clone();
@@ -62,7 +62,7 @@ fn genesis_namespace_is_covered_by_digest_and_is_the_only_identity_pin() {
 
 #[test]
 fn wire_upgrade_preserves_all_three_signed_payloads() {
-    let first = Namespace::jlucraft();
+    let first = Namespace::builtin();
     let next = Namespace::new(protocol::DEFAULT_ORGANIZATION, 2).unwrap();
     let key = Identity::generate();
     let ids = support::Identities::new(&[(&key, "admin", "club")], "admin");
@@ -183,7 +183,7 @@ fn custom_namespace_signatures_reject_cross_namespace_and_replay_durable_history
         });
     trust::sign_with_namespace(&mut record, &ids.root("club"), &namespace).unwrap();
     assert!(
-        trust::verify_signatures_with_namespace(&record, &protocol::Namespace::jlucraft()).is_err()
+        trust::verify_signatures_with_namespace(&record, &protocol::Namespace::builtin()).is_err()
     );
     assert!(trust::verify_signatures_with_namespace(&record, &namespace).is_ok());
     // Identity state derives its namespace from the pinned genesis.
@@ -221,7 +221,7 @@ fn custom_namespace_signatures_reject_cross_namespace_and_replay_durable_history
     .unwrap();
     assert!(
         command
-            .verify_with_namespace::<EmptyDomain>(&protocol::Namespace::jlucraft())
+            .verify_with_namespace::<EmptyDomain>(&protocol::Namespace::builtin())
             .is_err()
     );
     assert!(
@@ -245,7 +245,7 @@ fn custom_namespace_signatures_reject_cross_namespace_and_replay_durable_history
     let head = journal.head().unwrap();
     drop(journal);
     assert!(
-        Journal::open_with_namespace(&path, genesis.clone(), protocol::Namespace::jlucraft())
+        Journal::open_with_namespace(&path, genesis.clone(), protocol::Namespace::builtin())
             .is_err()
     );
     let reopened = Journal::open_with_namespace(
@@ -286,7 +286,7 @@ fn custom_namespace_envelopes_reject_cross_namespace_before_consuming_nonce() {
         digest: mcp::request_digest(&request).unwrap(),
     };
     let default =
-        mcp::sign_with_namespace(claims.clone(), &key, &protocol::Namespace::jlucraft()).unwrap();
+        mcp::sign_with_namespace(claims.clone(), &key, &protocol::Namespace::builtin()).unwrap();
     let signed = mcp::sign_with_namespace(claims, &key, &namespace).unwrap();
     assert_ne!(default.signature, signed.signature);
     let cache = mcp::ReplayCache::default();
@@ -300,7 +300,7 @@ fn custom_namespace_envelopes_reject_cross_namespace_before_consuming_nonce() {
         replay_cache: &cache,
     };
     assert!(matches!(
-        mcp::verify_with_namespace(&signed, 1, &expected, &protocol::Namespace::jlucraft()),
+        mcp::verify_with_namespace(&signed, 1, &expected, &protocol::Namespace::builtin()),
         Err(mcp::Error::Signature)
     ));
     assert!(matches!(
@@ -333,7 +333,7 @@ async fn custom_namespace_nodes_discover_only_their_own_services()
             NodeConfig {
                 namespace,
                 bootstrap: host.addresses(),
-                ..NodeConfig::new(protocol::Namespace::jlucraft())
+                ..NodeConfig::new(protocol::Namespace::builtin())
             },
         )
         .await?;
@@ -447,7 +447,7 @@ async fn custom_namespace_consensus_store_replays_signed_commands_and_snapshots(
     assert_eq!(target.state().await.revision, 1);
     drop(store);
     assert!(
-        Store::open_with_namespace(&path, genesis.clone(), protocol::Namespace::jlucraft()).is_err()
+        Store::open_with_namespace(&path, genesis.clone(), protocol::Namespace::builtin()).is_err()
     );
     let reopened = Store::open_with_namespace(&path, genesis, namespace).unwrap();
     assert_eq!(reopened.state().await.revision, 1);

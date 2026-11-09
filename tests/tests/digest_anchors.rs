@@ -15,10 +15,10 @@ fn journal_locks_replays_and_rejects_tampering_and_unauthorized_anchors() {
     let path = dir.path().join("business");
     let genesis = ids.genesis::<EmptyDomain>();
     let mut journal =
-        Journal::open_with_namespace(&path, genesis.clone(), protocol::Namespace::jlucraft())
+        Journal::open_with_namespace(&path, genesis.clone(), protocol::Namespace::builtin())
             .unwrap();
     assert!(
-        Journal::open_with_namespace(&path, genesis.clone(), protocol::Namespace::jlucraft())
+        Journal::open_with_namespace(&path, genesis.clone(), protocol::Namespace::builtin())
             .is_err()
     );
     let action = Action::AnchorDigest {
@@ -38,7 +38,7 @@ fn journal_locks_replays_and_rejects_tampering_and_unauthorized_anchors() {
                 action: action.clone(),
             },
         },
-        &protocol::Namespace::jlucraft(),
+        &protocol::Namespace::builtin(),
     )
     .unwrap();
     let history = ids.log.history_since(None).unwrap();
@@ -53,7 +53,7 @@ fn journal_locks_replays_and_rejects_tampering_and_unauthorized_anchors() {
     let expected = journal.state().clone();
     drop(journal);
     let reopened =
-        Journal::open_with_namespace(&path, genesis.clone(), protocol::Namespace::jlucraft())
+        Journal::open_with_namespace(&path, genesis.clone(), protocol::Namespace::builtin())
             .unwrap();
     assert_eq!(reopened.state(), &expected);
     drop(reopened);
@@ -61,7 +61,7 @@ fn journal_locks_replays_and_rejects_tampering_and_unauthorized_anchors() {
         serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     bytes[0]["state_hash"] = "0".repeat(64).into();
     std::fs::write(&path, serde_json::to_vec(&bytes).unwrap()).unwrap();
-    assert!(Journal::open_with_namespace(path, genesis, protocol::Namespace::jlucraft()).is_err());
+    assert!(Journal::open_with_namespace(path, genesis, protocol::Namespace::builtin()).is_err());
 }
 #[test]
 fn business_schema_contains_only_service_actions_and_requires_identity_binding() {

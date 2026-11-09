@@ -14,12 +14,12 @@ async fn owned_proxy_transfers_half_close_and_closes_listener_on_drop() -> Resul
     timeout(Duration::from_secs(20), async {
         let mut host = Node::start(
             Identity::generate(),
-            NodeConfig::new(node::protocol::Namespace::jlucraft()),
+            NodeConfig::new(node::protocol::Namespace::builtin()),
         )
         .await?;
         let player = Node::start(
             Identity::generate(),
-            NodeConfig::new(node::protocol::Namespace::jlucraft()),
+            NodeConfig::new(node::protocol::Namespace::builtin()),
         )
         .await?;
         let expected = player.peer_id();
@@ -89,7 +89,7 @@ async fn bootstrap_connection_can_also_reserve_a_relay() -> Result<()> {
         NodeConfig {
             listen: vec!["/ip4/127.0.0.1/tcp/0".parse()?],
             relay: Some(node::RelayConfig::default()),
-            ..NodeConfig::new(node::protocol::Namespace::jlucraft())
+            ..NodeConfig::new(node::protocol::Namespace::builtin())
         },
     )
     .await?;
@@ -102,7 +102,7 @@ async fn bootstrap_connection_can_also_reserve_a_relay() -> Result<()> {
         NodeConfig {
             listen: vec!["/ip4/127.0.0.1/tcp/0".parse()?],
             bootstrap: vec![address.clone()],
-            ..NodeConfig::new(node::protocol::Namespace::jlucraft())
+            ..NodeConfig::new(node::protocol::Namespace::builtin())
         },
     )
     .await?;

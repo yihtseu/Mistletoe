@@ -10,7 +10,7 @@ const NETWORK_DEADLINE: Duration = Duration::from_secs(45);
 
 fn genesis(root: &Identity) -> TrustGenesis {
     TrustGenesis {
-        namespace: protocol::Namespace::jlucraft(),
+        namespace: protocol::Namespace::builtin(),
         founders: vec![TrustFounder {
             member: "founder".into(),
             club: "organization".into(),
@@ -32,7 +32,7 @@ fn config(root: &Identity, identity: Identity, dir: &Path, name: &str) -> Config
     config.network = NodeConfig {
         listen: vec!["/ip4/127.0.0.1/tcp/0".parse().unwrap()],
         discovery_server: true,
-        ..NodeConfig::new(protocol::Namespace::jlucraft())
+        ..NodeConfig::new(protocol::Namespace::builtin())
     };
     config
 }
@@ -90,10 +90,10 @@ async fn empty_domain_federations_sync_trust_accept_governance_and_emit_events()
         let mut records = Vec::new();
         for action in actions {
             let mut record = state.draft(action);
-            trust::sign_with_namespace(&mut record, &root, &protocol::Namespace::jlucraft())
+            trust::sign_with_namespace(&mut record, &root, &protocol::Namespace::builtin())
                 .unwrap();
             if records.is_empty() {
-                trust::sign_with_namespace(&mut record, &member, &protocol::Namespace::jlucraft())
+                trust::sign_with_namespace(&mut record, &member, &protocol::Namespace::builtin())
                     .unwrap();
             }
             state.apply(&record).unwrap();
@@ -150,7 +150,7 @@ async fn empty_domain_federations_sync_trust_accept_governance_and_emit_events()
                         },
                     },
                 },
-                &protocol::Namespace::jlucraft(),
+                &protocol::Namespace::builtin(),
             )
             .unwrap();
             (pin, command)
