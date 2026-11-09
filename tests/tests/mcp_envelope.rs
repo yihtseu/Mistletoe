@@ -77,16 +77,26 @@ fn mcp_envelope_offline_vector() {
         CANONICAL_CLAIMS.as_bytes()
     );
     assert_eq!(
-        mcp::signing_bytes_with_namespace(&claims, &protocol::Namespace::jlucraft()).unwrap(),
+        mcp::signing_bytes_with_namespace(
+            &claims,
+            &protocol::Namespace::new("jlucraft", 1).unwrap()
+        )
+        .unwrap(),
         [
-            b"jlucraft/mcp/envelope/1\0".as_slice(),
+            protocol::Namespace::new("jlucraft", 1)
+                .unwrap()
+                .mcp_envelope_domain()
+                .as_slice(),
             CANONICAL_CLAIMS.as_bytes()
         ]
         .concat()
     );
-    let envelope =
-        mcp::sign_with_namespace(claims.clone(), &identity, &protocol::Namespace::jlucraft())
-            .unwrap();
+    let envelope = mcp::sign_with_namespace(
+        claims.clone(),
+        &identity,
+        &protocol::Namespace::new("jlucraft", 1).unwrap(),
+    )
+    .unwrap();
     assert_eq!(envelope.signature, SIGNATURE);
     let header = mcp::encode_header(&envelope).unwrap();
     assert!(!header.contains(['=', '+', '/']));
@@ -97,7 +107,7 @@ fn mcp_envelope_offline_vector() {
             &envelope,
             NOW,
             &expected(&request, &cache),
-            &protocol::Namespace::jlucraft()
+            &protocol::Namespace::new("jlucraft", 1).unwrap()
         )
         .unwrap()
         .claims(),

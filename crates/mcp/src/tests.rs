@@ -132,7 +132,10 @@ fn missing_and_malformed_headers_keep_bad_request_status() {
     let f = Fixture::new(4);
     for headers in [
         vec![],
-        vec![("X-JLUCraft-Envelope", b"invalid=".as_slice())],
+        vec![(
+            protocol::MCP_ENVELOPE_HEADER.to_ascii_uppercase().as_str(),
+            b"invalid=".as_slice(),
+        )],
     ] {
         assert_eq!(
             f.verifier.verify(headers, b"{}").unwrap_err().status_code(),
@@ -144,7 +147,7 @@ fn missing_and_malformed_headers_keep_bad_request_status() {
     let verified = f
         .verifier
         .verify(
-            [("x-jlucraft-envelope", header.as_bytes())],
+            [(protocol::MCP_ENVELOPE_HEADER, header.as_bytes())],
             &serde_json::to_vec(&body).unwrap(),
         )
         .unwrap();
@@ -242,7 +245,13 @@ fn configured_header_and_body_limits_return_payload_too_large() {
     let header = vec![b'a'; envelope::MAX_HEADER_BYTES + 1];
     assert_eq!(
         f.verifier
-            .verify([("X-JLUCraft-Envelope", header.as_slice())], b"{}")
+            .verify(
+                [(
+                    protocol::MCP_ENVELOPE_HEADER.to_ascii_uppercase().as_str(),
+                    header.as_slice()
+                )],
+                b"{}"
+            )
             .unwrap_err()
             .status_code(),
         413

@@ -58,7 +58,7 @@ file must be reconciled with the MIT package metadata before actual publication.
 `protocol::Namespace` contains `organization`, `wire_version`, and
 `signing_version`. Organizations contain 1–64 lowercase ASCII letters, digits,
 or hyphens. Both versions must be positive. `Namespace::jlucraft()` in code
-selects the existing JLUCraft bytes; `Namespace` has no `Default` implementation.
+selects the compile-time default organization namespace; `Namespace` has no `Default` implementation.
 Wire versions select transport protocols and KAD keys. Signing versions select
 all three signature domains and default to 1 independently of the wire version.
 The existing protocol constants retain the original JLUCraft bytes.
@@ -84,6 +84,12 @@ Use `open_with_namespace`, `sign_with_namespace`, and `verify_with_namespace` fo
 identity logs, governance journals, and offline signatures. Implicit namespace
 variants have been removed. Upgrading only the wire version preserves signature
 domains and signed payload bytes; it does not rewrite a pinned genesis.
+
+The build variable `UNION_ORGANIZATION` selects the compiled default organization,
+which is `jlucraft` when unset; without an override, protocol bytes remain unchanged.
+This setting applies to `Namespace::jlucraft()` and the exported protocol constants.
+All consumer repositories must build with the same value. These sentinel constants
+are rewritten by `resolve_protocol` at the node boundary to the configured namespace.
 
 ## MCP envelopes
 
@@ -152,6 +158,8 @@ cargo test --locked
 ```
 
 Run `python3 scripts/check-contracts.py` to verify all six cross-language mirrors against the protocol authority; use `python3 scripts/check-contracts.py --self-test` to test the checker in isolation.
+
+`check-contracts.py` also respects `UNION_ORGANIZATION` when checking protocol mirrors.
 
 Read [AGENTS.md](AGENTS.md) before making changes.
 

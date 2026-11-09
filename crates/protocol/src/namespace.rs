@@ -14,10 +14,25 @@ const MAX_ORGANIZATION_BYTES: usize = 64;
 const fn initial_signing_version() -> u32 {
     1
 }
+pub(crate) const fn valid_organization(o: &str) -> bool {
+    let bytes = o.as_bytes();
+    if bytes.is_empty() || bytes.len() > MAX_ORGANIZATION_BYTES {
+        return false;
+    }
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if !b.is_ascii_lowercase() && !b.is_ascii_digit() && b != b'-' {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
 impl Namespace {
     pub fn jlucraft() -> Self {
         Self {
-            organization: "jlucraft".into(),
+            organization: DEFAULT_ORGANIZATION.into(),
             wire_version: 1,
             signing_version: initial_signing_version(),
         }
@@ -32,14 +47,9 @@ impl Namespace {
         Ok(namespace)
     }
     pub fn validate(&self) -> Result<()> {
-        if self.organization.is_empty()
-            || self.organization.len() > MAX_ORGANIZATION_BYTES
+        if !valid_organization(&self.organization)
             || self.wire_version == 0
             || self.signing_version == 0
-            || !self
-                .organization
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
         {
             return Err(Error::protocol(
                 "invalid protocol namespace: organization must contain 1-64 lowercase ASCII letters, digits, or hyphens; versions must be positive",
@@ -164,9 +174,12 @@ impl Namespace {
 mod tests {
     use super::*;
     #[test]
-    fn default_namespace_preserves_every_wire_byte() {
+    fn builtin_namespace_matches_default_constants() {
         let n = Namespace::jlucraft();
-        assert_eq!(n.mcp_service_name(), "jlucraft-control");
+        assert_eq!(
+            n.mcp_service_name(),
+            format!("{DEFAULT_ORGANIZATION}-control")
+        );
         assert_eq!(n.mcp_envelope_header(), MCP_ENVELOPE_HEADER);
         assert_eq!(
             n.directory_protocol().as_bytes(),
@@ -191,11 +204,66 @@ mod tests {
             n.notifications_protocol().as_bytes(),
             APPLICATION_PUSH_PROTOCOL.as_bytes()
         );
-        assert_eq!(n.protocol_key("p").as_bytes(), b"jlucraft/protocol/p");
-        assert_eq!(n.service_key("s").as_bytes(), b"jlucraft/service/s");
+        assert_eq!(
+            n.protocol_key("p").as_bytes(),
+            format!("{DEFAULT_ORGANIZATION}/protocol/p").as_bytes()
+        );
+        assert_eq!(
+            n.service_key("s").as_bytes(),
+            format!("{DEFAULT_ORGANIZATION}/service/s").as_bytes()
+        );
         assert_eq!(n.mcp_envelope_domain(), MCP_ENVELOPE_DOMAIN);
         assert_eq!(n.governance_trusted_domain(), GOVERNANCE_TRUSTED_DOMAIN);
         assert_eq!(n.trust_signing_domain(), TRUST_SIGNING_DOMAIN);
+    }
+    #[test]
+    fn jlucraft_namespace_golden_bytes() {
+        let n = Namespace::new("jlucraft", 1).unwrap();
+        assert_eq!(n.kad_protocol().as_bytes(), b"/jlucraft/union/kad/1");
+        assert_eq!(n.node_protocol().as_bytes(), b"/jlucraft/union/1");
+        assert_eq!(
+            n.directory_protocol().as_bytes(),
+            b"/jlucraft/union/directory/1"
+        );
+        assert_eq!(
+            n.governance_protocol().as_bytes(),
+            b"/jlucraft/union/application/1"
+        );
+        assert_eq!(
+            n.events_protocol().as_bytes(),
+            b"/jlucraft/union/application-events/1"
+        );
+        assert_eq!(n.raft_protocol().as_bytes(), b"/jlucraft/union/raft/1");
+        assert_eq!(n.ops_protocol().as_bytes(), b"jlucraft/federated-ops/1");
+        assert_eq!(
+            n.session_protocol().as_bytes(),
+            b"/jlucraft/union/session/1"
+        );
+        assert_eq!(
+            n.documents_protocol().as_bytes(),
+            b"/jlucraft/union/documents/1"
+        );
+        assert_eq!(n.trust_protocol().as_bytes(), b"/jlucraft/union/trust/1");
+        assert_eq!(
+            n.notifications_protocol().as_bytes(),
+            b"/jlucraft/notifications/1"
+        );
+        assert_eq!(n.mcp_envelope_header().as_bytes(), b"x-jlucraft-envelope");
+        assert_eq!(n.mcp_service_name().as_bytes(), b"jlucraft-control");
+        assert_eq!(n.mcp_envelope_domain(), b"jlucraft/mcp/envelope/1\0");
+        assert_eq!(
+            n.governance_trusted_domain(),
+            b"jlucraft/governance/trusted/1\0"
+        );
+        assert_eq!(n.trust_signing_domain(), b"jlucraft/union/trust/1\0");
+        assert_eq!(n.protocol_key("p").as_bytes(), b"jlucraft/protocol/p");
+        assert_eq!(n.service_key("s").as_bytes(), b"jlucraft/service/s");
+    }
+    #[test]
+    fn default_organization_is_jlucraft_without_override() {
+        if option_env!("UNION_ORGANIZATION").is_none() {
+            assert_eq!(DEFAULT_ORGANIZATION, "jlucraft");
+        }
     }
     #[test]
     fn custom_namespace_changes_protocols_keys_and_domains() {
@@ -224,7 +292,7 @@ mod tests {
     #[test]
     fn wire_version_changes_protocols_and_kad_keys_but_not_signing_domains() {
         let first = Namespace::jlucraft();
-        let next = Namespace::new("jlucraft", 2).unwrap();
+        let next = Namespace::new(DEFAULT_ORGANIZATION, 2).unwrap();
         for protocol in [
             DIRECTORY_PROTOCOL,
             GOVERNANCE_PROTOCOL,
@@ -301,7 +369,7 @@ mod tests {
     fn namespace_config_requires_identity_and_defaults_only_signing_version() {
         let legacy: Namespace =
             serde_json::from_str(r#"{"organization":"jlucraft","version":1}"#).unwrap();
-        assert_eq!(legacy, Namespace::jlucraft());
+        assert_eq!(legacy, Namespace::new("jlucraft", 1).unwrap());
         assert_eq!(
             serde_json::to_value(&legacy).unwrap(),
             serde_json::json!({

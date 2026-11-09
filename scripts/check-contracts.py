@@ -11,12 +11,15 @@ import ast
 from dataclasses import dataclass
 import json
 import operator
+import os
 from pathlib import Path
 import re
 import sys
 import unittest
+from unittest.mock import patch
 
 
+PROTOCOL_BUILD = "union-core/crates/protocol/build.rs"
 PROTOCOL = "union-core/crates/protocol/src/lib.rs"
 DISCOVERY = "union-manager/app/src/main/kotlin/com/jlucraft/manager/nativecore/OperationsDiscovery.kt"
 OPS = "union-manager/app/src/main/kotlin/com/jlucraft/manager/nativecore/GameOpsProtocol.kt"
@@ -88,6 +91,30 @@ def constant(source, name):
     return match[1].strip(), match
 
 
+def default_organization(sources):
+    match = sources[PROTOCOL_BUILD].one(
+        r'\bconst DEFAULT_ORGANIZATION\s*:\s*&str\s*=\s*("(?:\\.|[^"\\])*")\s*;',
+        "default organization string literal")
+    default = json.loads(match[1])
+    return os.environ.get("UNION_ORGANIZATION", default)
+
+
+def rust_string_value(value, sources):
+    try:
+        return json.loads(value)
+    except json.JSONDecodeError:
+        pass
+    fragment = r'"(?:\\.|[^"\\])*"|organization!\(\)'
+    expression = re.fullmatch(
+        rf'concat!\(\s*({fragment})(?:\s*,\s*({fragment}))*\s*\)', value)
+    if expression is None:
+        raise ContractError(f"unsupported Rust string expression: {value}")
+    return "".join(
+        default_organization(sources) if part == "organization!()" else json.loads(part)
+        for part in re.findall(fragment, value[len("concat!("):-1])
+    )
+
+
 def read_only_ops(source):
     enum, enum_match = source.block(r"\bpub enum OpsOp\s*\{", "OpsOp enum")
     prefix = source.code[:enum_match.start()]
@@ -145,7 +172,7 @@ def check(sources):
     def rust_string(name):
         def read(source):
             value, match = constant(source, name)
-            return json.loads(value), match
+            return rust_string_value(value, sources), match
         return read
 
     def rust_integer(name):
@@ -187,11 +214,18 @@ def check(sources):
 
 
 class SelfTest(unittest.TestCase):
+    def setUp(self):
+        environment = patch.dict(os.environ)
+        environment.start()
+        self.addCleanup(environment.stop)
+        os.environ.pop("UNION_ORGANIZATION", None)
+
     def fixtures(self):
         # Synthetic syntax fixtures, never production contract data.
         return {
+            PROTOCOL_BUILD: Source(PROTOCOL_BUILD, 'const DEFAULT_ORGANIZATION: &str = "fixture";'),
             PROTOCOL: Source(PROTOCOL, '''
-pub const OPS_PROTOCOL: &str = "fixture/9";
+pub const OPS_PROTOCOL: &str = concat!(organization!(), "/9");
 pub const GAME_SESSION_FILE: &str = "fixture.json";
 pub const GAME_ADAPTER_VERSION: u32 = 9;
 pub const MAX_REPORT_PLAYERS: usize = 7;
@@ -211,6 +245,28 @@ if (session.get("protocol_version").getAsInt() != 9) throw new IllegalArgumentEx
             OUTBOX: Source(OUTBOX, '''static final int MAX_REPORT_PLAYERS = 7;
 private static final int MAX_REPORT_BYTES = 3072;'''),
         }
+
+    def test_default_organization_drift(self):
+        sources = self.fixtures()
+        sources[PROTOCOL_BUILD] = Source(
+            PROTOCOL_BUILD, 'const DEFAULT_ORGANIZATION: &str = "changed";')
+        errors = check(sources)
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn("expected 'changed/9'", errors[0])
+
+    def test_organization_override_drift(self):
+        with patch.dict(os.environ, {"UNION_ORGANIZATION": "acme"}):
+            errors = check(self.fixtures())
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn("expected 'acme/9'", errors[0])
+
+    def test_unsupported_concat_fails_closed(self):
+        sources = self.fixtures()
+        sources[PROTOCOL] = Source(PROTOCOL, sources[PROTOCOL].text.replace(
+            'concat!(organization!(), "/9")', 'concat!(organization!(), unsupported!())'))
+        errors = check(sources)
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn("cannot verify; unsupported Rust string expression", errors[0])
 
     def test_consistent(self):
         self.assertEqual(check(self.fixtures()), [])
@@ -263,7 +319,7 @@ def main():
         return 0 if result.wasSuccessful() else 1
     workspace = Path(__file__).resolve().parents[2]
     sources, errors = {}, []
-    for path in (PROTOCOL, DISCOVERY, OPS, SCORING, OUTBOX):
+    for path in (PROTOCOL, PROTOCOL_BUILD, DISCOVERY, OPS, SCORING, OUTBOX):
         try:
             sources[path] = Source(path, (workspace / path).read_text(encoding="utf-8"))
         except (OSError, UnicodeError) as error:

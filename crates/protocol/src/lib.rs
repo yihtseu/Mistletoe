@@ -61,15 +61,28 @@ use futures::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use prost::Message;
 use sha2::{Digest, Sha256};
 
-pub const KAD_PROTOCOL: &str = "/jlucraft/union/kad/1";
-pub const NODE_PROTOCOL: &str = "/jlucraft/union/1";
-pub const GOVERNANCE_TRUSTED_DOMAIN: &[u8] = b"jlucraft/governance/trusted/1\0";
-pub const DIRECTORY_PROTOCOL: &str = "/jlucraft/union/directory/1";
-pub const GOVERNANCE_PROTOCOL: &str = "/jlucraft/union/application/1";
-pub const EVENTS_PROTOCOL: &str = "/jlucraft/union/application-events/1";
-pub const RAFT_PROTOCOL: &str = "/jlucraft/union/raft/1";
-pub const OPS_PROTOCOL: &str = "jlucraft/federated-ops/1";
-pub const SESSION_PROTOCOL: &str = "/jlucraft/union/session/1";
+/// Default organization compiled in through `UNION_ORGANIZATION` (default `jlucraft`).
+macro_rules! organization {
+    () => {
+        env!("FEDERATION_PROTOCOL_ORGANIZATION")
+    };
+}
+pub const DEFAULT_ORGANIZATION: &str = organization!();
+const _: () = assert!(
+    namespace::valid_organization(DEFAULT_ORGANIZATION),
+    "UNION_ORGANIZATION must contain 1-64 lowercase ASCII letters, digits, or hyphens"
+);
+
+pub const KAD_PROTOCOL: &str = concat!("/", organization!(), "/union/kad/1");
+pub const NODE_PROTOCOL: &str = concat!("/", organization!(), "/union/1");
+pub const GOVERNANCE_TRUSTED_DOMAIN: &[u8] =
+    concat!(organization!(), "/governance/trusted/1\0").as_bytes();
+pub const DIRECTORY_PROTOCOL: &str = concat!("/", organization!(), "/union/directory/1");
+pub const GOVERNANCE_PROTOCOL: &str = concat!("/", organization!(), "/union/application/1");
+pub const EVENTS_PROTOCOL: &str = concat!("/", organization!(), "/union/application-events/1");
+pub const RAFT_PROTOCOL: &str = concat!("/", organization!(), "/union/raft/1");
+pub const OPS_PROTOCOL: &str = concat!(organization!(), "/federated-ops/1");
+pub const SESSION_PROTOCOL: &str = concat!("/", organization!(), "/union/session/1");
 pub const MAX_FRAME: usize = 64 * 1024;
 pub const MAX_SERVICE_METADATA: usize = 512;
 pub const MAX_DIRECTORY_ADDRESSES: usize = 8;
@@ -255,7 +268,7 @@ pub enum LlmFrame {
 }
 
 /// Identity-authorized, content-addressed documents.
-pub const DOCUMENT_PROTOCOL: &str = "/jlucraft/union/documents/1";
+pub const DOCUMENT_PROTOCOL: &str = concat!("/", organization!(), "/union/documents/1");
 #[derive(Clone, PartialEq, Message)]
 pub struct DocumentRequest {
     #[prost(string, tag = "1")]
@@ -385,8 +398,8 @@ pub struct OpsDelegation {
     pub arguments: Option<serde_json::Value>,
 }
 
-pub const MCP_ENVELOPE_HEADER: &str = "x-jlucraft-envelope";
-pub const MCP_ENVELOPE_DOMAIN: &[u8] = b"jlucraft/mcp/envelope/1\0";
+pub const MCP_ENVELOPE_HEADER: &str = concat!("x-", organization!(), "-envelope");
+pub const MCP_ENVELOPE_DOMAIN: &[u8] = concat!(organization!(), "/mcp/envelope/1\0").as_bytes();
 
 /// Field order is the canonical JSON order used by MCP envelope signatures.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -973,8 +986,8 @@ pub enum FileNode {
 }
 
 /// Unified, explicitly revoked federation identity history. No qualification expires.
-pub const TRUST_PROTOCOL: &str = "/jlucraft/union/trust/1";
-pub const TRUST_SIGNING_DOMAIN: &[u8] = b"jlucraft/union/trust/1\0";
+pub const TRUST_PROTOCOL: &str = concat!("/", organization!(), "/union/trust/1");
+pub const TRUST_SIGNING_DOMAIN: &[u8] = concat!(organization!(), "/union/trust/1\0").as_bytes();
 pub const MAX_TRUST_RECORD: usize = 48 * 1024;
 pub const MAX_TRUST_PAGE: usize = 64;
 
@@ -1182,7 +1195,7 @@ impl From<&str> for ClientFailure {
 }
 
 /// Private push subscriptions travel only over an authorized service stream, never the application journal.
-pub const APPLICATION_PUSH_PROTOCOL: &str = "/jlucraft/notifications/1";
+pub const APPLICATION_PUSH_PROTOCOL: &str = concat!("/", organization!(), "/notifications/1");
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ApplicationPushRequest {

@@ -33,7 +33,7 @@ fn genesis_namespace_is_covered_by_digest_and_is_the_only_identity_pin() {
     assert_eq!(record.federation, genesis.namespace.organization);
     for namespace in [
         Namespace::new("other", 1).unwrap(),
-        Namespace::new("jlucraft", 2).unwrap(),
+        Namespace::new(protocol::DEFAULT_ORGANIZATION, 2).unwrap(),
         Namespace {
             signing_version: 2,
             ..Namespace::jlucraft()
@@ -63,7 +63,7 @@ fn genesis_namespace_is_covered_by_digest_and_is_the_only_identity_pin() {
 #[test]
 fn wire_upgrade_preserves_all_three_signed_payloads() {
     let first = Namespace::jlucraft();
-    let next = Namespace::new("jlucraft", 2).unwrap();
+    let next = Namespace::new(protocol::DEFAULT_ORGANIZATION, 2).unwrap();
     let key = Identity::generate();
     let ids = support::Identities::new(&[(&key, "admin", "club")], "admin");
     let dir = tempfile::tempdir().unwrap();
@@ -160,7 +160,15 @@ fn wire_upgrade_preserves_all_three_signed_payloads() {
 
 #[test]
 fn custom_namespace_signatures_reject_cross_namespace_and_replay_durable_history() {
-    let namespace = Namespace::new("acme", 2).unwrap();
+    let namespace = Namespace::new(
+        if protocol::DEFAULT_ORGANIZATION == "acme" {
+            "other"
+        } else {
+            "acme"
+        },
+        2,
+    )
+    .unwrap();
     let admin = Identity::generate();
     let ids = support::Identities::new_with_namespace(
         &[(&admin, "admin", "club")],
@@ -218,7 +226,9 @@ fn custom_namespace_signatures_reject_cross_namespace_and_replay_durable_history
     );
     assert!(
         command
-            .verify_with_namespace::<EmptyDomain>(&Namespace::new("acme", 3).unwrap())
+            .verify_with_namespace::<EmptyDomain>(
+                &Namespace::new(&namespace.organization, 3).unwrap()
+            )
             .is_ok()
     );
     command
@@ -238,15 +248,27 @@ fn custom_namespace_signatures_reject_cross_namespace_and_replay_durable_history
         Journal::open_with_namespace(&path, genesis.clone(), protocol::Namespace::jlucraft())
             .is_err()
     );
-    let reopened =
-        Journal::open_with_namespace(&path, genesis, Namespace::new("acme", 3).unwrap()).unwrap();
+    let reopened = Journal::open_with_namespace(
+        &path,
+        genesis,
+        Namespace::new(&namespace.organization, 3).unwrap(),
+    )
+    .unwrap();
     assert_eq!(reopened.state().revision, 1);
     assert_eq!(reopened.head().unwrap(), head);
 }
 
 #[test]
 fn custom_namespace_envelopes_reject_cross_namespace_before_consuming_nonce() {
-    let namespace = Namespace::new("acme", 2).unwrap();
+    let namespace = Namespace::new(
+        if protocol::DEFAULT_ORGANIZATION == "acme" {
+            "other"
+        } else {
+            "acme"
+        },
+        2,
+    )
+    .unwrap();
     let key = Identity::generate();
     let request = mcp::canonical_request("ping", None);
     let claims = McpClaims {
@@ -425,8 +447,7 @@ async fn custom_namespace_consensus_store_replays_signed_commands_and_snapshots(
     assert_eq!(target.state().await.revision, 1);
     drop(store);
     assert!(
-        Store::open_with_namespace(&path, genesis.clone(), protocol::Namespace::jlucraft())
-            .is_err()
+        Store::open_with_namespace(&path, genesis.clone(), protocol::Namespace::jlucraft()).is_err()
     );
     let reopened = Store::open_with_namespace(&path, genesis, namespace).unwrap();
     assert_eq!(reopened.state().await.revision, 1);
