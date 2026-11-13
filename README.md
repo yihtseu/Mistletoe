@@ -4,7 +4,7 @@ A library-only Cargo workspace for JLUCraft identity, protocol, governance, netw
 
 ## Setup and structure
 
-The protocol schema is defined in `crates/protocol/src/lib.rs`. Libraries live in `crates/`; cross-library acceptance inputs live in `tests/`. `events` provides office records and `client` provides general native clients. Game composition lives in the service host. Keep this checkout adjacent to its active consumers: `federated-server` and `FollyLauncher`. Retain the retired `union-manager` checkout for migration reference and source contract checks.
+The protocol schema is defined in `crates/protocol/src/lib.rs`. Libraries live in `crates/`; cross-library acceptance inputs live in `tests/`. `events` provides office records and `client` provides general native clients. This library workspace builds and validates independently. JLUCraft's game products use the central skin station and do not consume these libraries.
 
 ## Packages and versions
 
@@ -156,10 +156,6 @@ cargo fmt --check
 cargo clippy --all-targets --locked -- -D warnings
 cargo test --locked
 ```
-
-Run `python3 scripts/check-contracts.py` to verify all six cross-language mirrors against the protocol authority; use `python3 scripts/check-contracts.py --self-test` to test the checker in isolation.
-
-`check-contracts.py` also respects `UNION_ORGANIZATION` when checking protocol mirrors.
 
 Read [AGENTS.md](AGENTS.md) before making changes.
 
