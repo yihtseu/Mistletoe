@@ -598,19 +598,10 @@ impl<D: Domain> Federation<D> {
         self.drain().await;
         let mut failure = self.lifecycle.lock().await.failure.take();
         drop(self.authority);
-        match Arc::try_unwrap(self.node) {
-            Ok(node) => {
-                if let Err(error) = node.shutdown().await
-                    && failure.is_none()
-                {
-                    failure = Some(error);
-                }
-            }
-            Err(_) => {
-                if failure.is_none() {
-                    failure = Some(Error::protocol("node still held by a service task"));
-                }
-            }
+        if let Err(error) = self.node.shutdown().await
+            && failure.is_none()
+        {
+            failure = Some(error);
         }
         failure.map_or(Ok(()), Err)
     }

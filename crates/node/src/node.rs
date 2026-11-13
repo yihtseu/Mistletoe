@@ -167,7 +167,7 @@ pub struct Node {
     policy_changes: watch::Sender<()>,
     addresses: watch::Receiver<Vec<Multiaddr>>,
     incoming: Option<mpsc::Receiver<IncomingSession>>,
-    task: JoinHandle<()>,
+    task: tokio::sync::Mutex<Option<JoinHandle<()>>>,
 }
 
 impl Node {
@@ -344,7 +344,7 @@ impl Node {
             policy_changes,
             addresses,
             incoming: Some(incoming),
-            task,
+            task: tokio::sync::Mutex::new(Some(task)),
         };
         timeout(REQUEST_TIMEOUT, async {
             while node.addresses.borrow().is_empty() {
@@ -586,21 +586,33 @@ impl Node {
         .map_err(|_| Error::Timeout)?
     }
 
-    pub async fn shutdown(mut self) -> Result<()> {
+    pub async fn shutdown(&self) -> Result<()> {
+        let mut running = self.task.lock().await;
+        let Some(task) = running.as_mut() else {
+            return Ok(());
+        };
         let (tx, rx) = oneshot::channel();
-        self.commands
-            .send(Command::Shutdown(tx))
-            .await
-            .map_err(|_| Error::Stopped)?;
-        let result = rx.await.map_err(|_| Error::Stopped)?;
-        (&mut self.task).await.map_err(network)?;
-        result
+        let stopped = match self.commands.send(Command::Shutdown(tx)).await {
+            Ok(()) => rx
+                .await
+                .map_err(|_| Error::Stopped)
+                .and_then(|result| result),
+            Err(_) => Err(Error::Stopped),
+        };
+        let joined = task.await.map_err(network);
+        running.take();
+        match (stopped, joined) {
+            (Ok(()), result) | (result, Ok(())) => result,
+            (Err(stopped), Err(joined)) => Err(network(format!("{stopped}; {joined}"))),
+        }
     }
 }
 
 impl Drop for Node {
     fn drop(&mut self) {
-        self.task.abort();
+        if let Some(task) = self.task.get_mut() {
+            task.abort();
+        }
     }
 }
 
