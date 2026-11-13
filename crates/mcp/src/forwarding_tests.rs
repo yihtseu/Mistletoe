@@ -50,7 +50,7 @@ fn injected_ops_mapping_preserves_signed_request_and_argument_presence() {
     let mut digests = Vec::new();
     for arguments in [None, Some(json!({}))] {
         let mut body = Fixture::<()>::body("inspect_machine", arguments.clone());
-        body["params"]["_meta"] = json!({"progressToken":1});
+        body["params"]["_meta"]["progressToken"] = json!(1);
         let signed = f.sign(&body);
         let verified = f.verify(signed.clone(), &body).unwrap();
         digests.push(verified.digest.clone());

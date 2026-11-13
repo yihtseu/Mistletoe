@@ -60,7 +60,7 @@ pub struct ConsensusConfig {
     pub members: Vec<String>,
 }
 impl ConsensusConfig {
-    fn peers(&self) -> Result<std::collections::BTreeMap<u64, authority::consensus::Peer>> {
+    pub fn peers(&self) -> Result<std::collections::BTreeMap<u64, authority::consensus::Peer>> {
         let mut members = std::collections::BTreeMap::new();
         for address in &self.members {
             let addr: node::Multiaddr = address.parse().map_err(Error::protocol)?;
@@ -539,6 +539,22 @@ impl<D: Domain> Federation<D> {
         let log = self.log.lock().await;
         if *self.stop.borrow() {
             return Err(Error::Stopped);
+        }
+        log.mark_current()
+    }
+    /// Read locally verified history for host administration, including while stale.
+    /// Network callers require the host's own authentication policy.
+    pub async fn local_identity_history(&self) -> Result<journal::journal::TrustHistory> {
+        self.log.lock().await.history_since(None)
+    }
+    /// Confirm an operator-reviewed identity checkpoint without a concurrent head change.
+    pub async fn confirm_identity(&self, checkpoint: &protocol::TrustCheckpoint) -> Result<()> {
+        let log = self.log.lock().await;
+        if *self.stop.borrow() {
+            return Err(Error::Stopped);
+        }
+        if log.state().checkpoint() != checkpoint {
+            return Err(Error::Conflict);
         }
         log.mark_current()
     }

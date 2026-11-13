@@ -9,12 +9,7 @@ pub use identity::mcp_envelope::{ReplayCache, decode_header, encode_header};
 use protocol::{McpEnvelope, Namespace};
 use serde_json::Value;
 
-pub const LOCAL_METHODS: [&str; 4] = [
-    "initialize",
-    "tools/list",
-    "ping",
-    "notifications/initialized",
-];
+pub const LOCAL_METHODS: [&str; 3] = ["server/discover", "tools/list", "ping"];
 
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -229,6 +224,7 @@ impl<T> Verifier<T> {
         {
             return Err(Error::Forbidden);
         }
+        protocol::validate_mcp_metadata(&request).map_err(|_| Error::BadRequest)?;
         let target = self.config.principals[principal]
             .audience
             .expected(tool)

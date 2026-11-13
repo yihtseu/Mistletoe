@@ -7,3 +7,4 @@ pub mod governance;
 
 mod domain;
 pub use domain::{Context, CoreView, Domain, EmptyDomain, State};
+pub mod agentic;

@@ -91,6 +91,80 @@ impl<D: Domain> Authority<D> {
             Self::Replicated(cluster) => cluster.snapshot(actor).await,
         }
     }
+    /// Authorized snapshot with the durable head needed for local caller signing.
+    pub async fn response(&self, actor: crate::PeerId) -> Result<crate::journal::Response<D>> {
+        match self {
+            Self::Local { journal, view, .. } => {
+                let current = view.state()?;
+                let journal = journal.lock().await;
+                if !journal.state().can_read(&actor.to_string(), &current) {
+                    return Err(crate::Error::Denied);
+                }
+                journal.snapshot()
+            }
+            #[cfg(feature = "consensus")]
+            Self::Replicated(cluster) => cluster.response(actor).await,
+        }
+    }
+    /// Signed identity history for a caller already admitted to this authority.
+    pub async fn identity_history(
+        &self,
+        actor: crate::PeerId,
+    ) -> Result<crate::journal::TrustHistory> {
+        self.state(actor).await?;
+        let log = match self {
+            Self::Local { log, .. } => log,
+            #[cfg(feature = "consensus")]
+            Self::Replicated(cluster) => &cluster.identity.0,
+        };
+        log.lock().await.history_since(None)
+    }
+    /// Accept a caller-signed command without loading the caller's private key.
+    pub async fn execute_signed(&self, actor: crate::PeerId, command: SignedCommand) -> Result<()> {
+        match self {
+            Self::Local { journal, log, view } => {
+                let mut journal = journal.lock().await;
+                let log = log.lock().await;
+                let current = view.state()?;
+                let (signer, _) = command.verify_with_namespace::<D>(journal.namespace())?;
+                if signer != actor.to_string() {
+                    return Err(crate::Error::Denied);
+                }
+                let history = log.history_since(journal.identity_checkpoint())?;
+                journal.execute(command, history, &current, now_ms()?)
+            }
+            #[cfg(feature = "consensus")]
+            Self::Replicated(cluster) => {
+                let (signer, _) = command.verify_with_namespace::<D>(cluster.node.namespace())?;
+                if signer != actor.to_string() {
+                    return Err(crate::Error::Denied);
+                }
+                let response = cluster.response(actor).await?;
+                let proof = response.proof.ok_or(crate::Error::Denied)?;
+                let history = cluster
+                    .identity
+                    .0
+                    .lock()
+                    .await
+                    .history_since(proof.identity.as_ref())?;
+                let result = cluster
+                    .execute(
+                        actor,
+                        crate::journal::Exchange {
+                            genesis_hash: cluster.cluster.clone(),
+                            delegation: None,
+                            request: crate::journal::Request::Execute { command, history },
+                        },
+                        &cluster.node.namespace().governance_protocol(),
+                    )
+                    .await?;
+                match result.error {
+                    None => Ok(()),
+                    Some(error) => Err(crate::Error::Protocol(error)),
+                }
+            }
+        }
+    }
     /// Verified local projection for service runtimes; never use this as a persisted snapshot.
     pub async fn operational_state(&self, actor: crate::PeerId) -> Result<State<D>> {
         let mut state = self.state(actor).await?;

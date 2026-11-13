@@ -319,6 +319,9 @@ verified identity head is current, or use `synchronize(peer).await` to fetch and
 verify a peer's complete signed identity history. Refresh is available in both
 modes so expired replicas can recover without restarting. Synchronization failure immediately marks the view stale; shutdown
 also invalidates it. No background task renews authorization freshness.
+Host administration can read `local_identity_history` while stale and use
+`confirm_identity` to confirm a reviewed checkpoint. A changed head rejects the
+confirmation. Hosts must restrict these operations to their own administrator.
 
 `config.namespace` and `config.session_policy` override their network equivalents.
 The session policy is an optional `Arc<dyn Fn(&TrustState, &str) -> Option<String>
@@ -340,6 +343,33 @@ consensus is configured. `shutdown().await` signals cancellation and returns
 unit; `join().await` drains tasks, stops Raft and the node, and returns task errors.
 
 ## MCP envelope gateway
+
+The MCP verifier uses the 2026-07-28 protocol. Discovery uses `server/discover`;
+each request supplies the protocol version, client information, and client
+capabilities in `params._meta`. The previous initialization handshake is removed.
+
+## Agentic execution
+
+`protocol::agentic` defines the tool, capability, task, and receipt schema.
+`action_schema()` generates the agent action JSON Schema from these Rust types.
+`state::agentic::Agentic` implements their deterministic transitions. An
+administrator registers tools, permitted owners, and executor keys. Owners grant
+agents bounded calls, units, lifetime, and fixed argument fields. Tasks reserve
+budget before approval, pin the registered tool generation, and acquire a fenced
+execution lease. Starting spends the reservation; completion records a receipt.
+Revocation and membership changes are checked before execution. `Tick` advances
+expiry using the journal's committed time. An expired running lease becomes
+uncertain; its owner must record a result, cancel, or authorize another attempt.
+
+`Authority::execute_signed` accepts a locally signed command, checks the caller
+key, and supplies verified identity history from the node. `response` and
+`identity_history` support local signing without sending an agent key to a node.
+The federation integration test runs three voters through agent submission,
+approval, competing executors, receipts, leader replacement, and restart.
+The independent `agentic-node` repository supplies the executable service and
+local signing bridge; this workspace remains library-only.
+
+## MCP gateway configuration
 
 `federation-mcp` exposes two layers without an HTTP framework dependency.
 The default feature set is empty. Its verification layer depends on `protocol`,

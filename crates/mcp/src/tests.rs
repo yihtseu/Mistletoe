@@ -33,10 +33,9 @@ impl Fixture {
                     route: (),
                 },
                 tools: [
-                    "initialize",
+                    "server/discover",
                     "tools/list",
                     "ping",
-                    "notifications/initialized",
                     "inspect",
                     "snapshot",
                     "submit",
@@ -74,7 +73,7 @@ impl<T> Fixture<T> {
         }
     }
     fn body(tool: &str, arguments: Option<Value>) -> Value {
-        let mut body = json!({"method":"tools/call", "params":{"name":tool}});
+        let mut body = json!({"jsonrpc":"2.0","id":1,"method":"tools/call", "params":{"name":tool,"_meta":protocol::mcp_metadata("fixture","0.2.0")}});
         if let Some(arguments) = arguments {
             body["params"]["arguments"] = arguments;
         }
@@ -267,14 +266,13 @@ fn configured_header_and_body_limits_return_payload_too_large() {
 }
 #[test]
 fn commitment_preserves_nested_metadata_and_argument_presence() {
-    let body =
-        json!({"method":"initialize", "params":{"_meta":{"progressToken":1},"capabilities":{}}});
+    let body = json!({"method":"server/discover", "params":{"_meta":{"progressToken":1}}});
     assert_eq!(
         request_commitment(&body).unwrap(),
-        envelope::canonical_request("initialize", Some(&json!({"capabilities":{}})))
+        envelope::canonical_request("server/discover", Some(&json!({})))
     );
     let mut body = Fixture::<()>::body("inspect", Some(json!({"_meta":{"signed":true}})));
-    body["params"]["_meta"] = json!({"progressToken":1});
+    body["params"]["_meta"]["progressToken"] = json!(1);
     assert_eq!(
         request_commitment(&body).unwrap(),
         envelope::canonical_request("inspect", Some(&json!({"_meta":{"signed":true}})))
@@ -284,7 +282,7 @@ fn commitment_preserves_nested_metadata_and_argument_presence() {
 #[test]
 fn rpc_methods_and_tool_names_remain_separate() {
     let f = Fixture::new(4);
-    let body = Fixture::<()>::body("initialize", Some(json!({})));
+    let body = Fixture::<()>::body("server/discover", Some(json!({})));
     let signed = f.sign(&body);
     assert_eq!(f.verify(signed, &body).unwrap_err().status_code(), 403);
     let body = json!({"method":"inspect", "params":{}});

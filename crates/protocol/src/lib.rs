@@ -68,6 +68,224 @@ macro_rules! organization {
     };
 }
 pub const DEFAULT_ORGANIZATION: &str = organization!();
+pub const MCP_PROTOCOL_VERSION: &str = "2026-07-28";
+pub const MCP_VERSION_META: &str = "io.modelcontextprotocol/protocolVersion";
+pub const MCP_CLIENT_INFO_META: &str = "io.modelcontextprotocol/clientInfo";
+pub const MCP_CLIENT_CAPABILITIES_META: &str = "io.modelcontextprotocol/clientCapabilities";
+
+pub fn mcp_metadata(client: &str, version: &str) -> serde_json::Value {
+    serde_json::Value::Object(serde_json::Map::from_iter([
+        (
+            MCP_VERSION_META.into(),
+            serde_json::json!(MCP_PROTOCOL_VERSION),
+        ),
+        (
+            MCP_CLIENT_INFO_META.into(),
+            serde_json::json!({"name":client,"version":version}),
+        ),
+        (MCP_CLIENT_CAPABILITIES_META.into(), serde_json::json!({})),
+    ]))
+}
+pub fn validate_mcp_metadata(request: &serde_json::Value) -> Result<()> {
+    let metadata = request
+        .pointer("/params/_meta")
+        .ok_or_else(|| Error::protocol("MCP request metadata required"))?;
+    let info = &metadata[MCP_CLIENT_INFO_META];
+    if request["jsonrpc"] != "2.0"
+        || metadata[MCP_VERSION_META] != MCP_PROTOCOL_VERSION
+        || !metadata[MCP_CLIENT_CAPABILITIES_META].is_object()
+        || !["name", "version"].iter().all(|key| {
+            info[*key]
+                .as_str()
+                .is_some_and(|value| !value.is_empty() && value.len() <= 256)
+        })
+    {
+        return Err(Error::protocol("invalid MCP request metadata"));
+    }
+    Ok(())
+}
+
+/// Agentic execution contracts. State transitions live in federation-state.
+pub mod agentic {
+    use serde::{Deserialize, Serialize};
+    use std::collections::{BTreeMap, BTreeSet};
+
+    pub const MAX_TOOLS: usize = 128;
+    pub const MAX_CAPABILITIES: usize = 2048;
+    pub const MAX_TASKS: usize = 2048;
+    pub const MAX_JSON_BYTES: usize = 16 * 1024;
+    pub const MAX_LEASE_MS: u64 = 5 * 60 * 1000;
+    pub const MAX_TASK_TTL_MS: u64 = 24 * 60 * 60 * 1000;
+    pub const MAX_GRANT_TTL_MS: u64 = 30 * MAX_TASK_TTL_MS;
+
+    #[derive(
+        Clone, Debug, Serialize, Deserialize, schemars::JsonSchema, PartialEq, Eq, PartialOrd, Ord,
+    )]
+    #[serde(transparent)]
+    pub struct ToolId(pub String);
+    #[derive(
+        Clone, Debug, Serialize, Deserialize, schemars::JsonSchema, PartialEq, Eq, PartialOrd, Ord,
+    )]
+    #[serde(transparent)]
+    pub struct CapabilityId(pub String);
+    #[derive(
+        Clone, Debug, Serialize, Deserialize, schemars::JsonSchema, PartialEq, Eq, PartialOrd, Ord,
+    )]
+    #[serde(transparent)]
+    pub struct TaskId(pub String);
+
+    #[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema, PartialEq, Eq)]
+    #[serde(deny_unknown_fields)]
+    pub struct Tool {
+        pub id: ToolId,
+        pub service: String,
+        pub name: String,
+        pub description: String,
+        pub input_schema: serde_json::Value,
+        pub executors: BTreeSet<String>,
+        pub allowed_owners: BTreeSet<String>,
+        pub units: u64,
+        pub requires_approval: bool,
+        pub enabled: bool,
+    }
+    #[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema, PartialEq, Eq)]
+    pub struct RegisteredTool {
+        pub definition: Tool,
+        pub generation: u64,
+    }
+
+    #[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema, PartialEq, Eq)]
+    #[serde(deny_unknown_fields)]
+    pub struct Grant {
+        pub id: CapabilityId,
+        pub agent: String,
+        pub tools: BTreeSet<ToolId>,
+        pub fixed_arguments: BTreeMap<String, serde_json::Value>,
+        pub max_calls: u64,
+        pub max_units: u64,
+        pub ttl_ms: u64,
+    }
+    #[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema, PartialEq, Eq)]
+    pub struct Capability {
+        pub grant: Grant,
+        pub owner: String,
+        pub expires_ms: u64,
+        pub revoked: bool,
+        pub used_calls: u64,
+        pub used_units: u64,
+        pub reserved_calls: u64,
+        pub reserved_units: u64,
+    }
+    #[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema, PartialEq, Eq)]
+    pub struct Lease {
+        pub executor: String,
+        pub attempt: u64,
+        pub expires_ms: u64,
+    }
+    #[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema, PartialEq, Eq)]
+    #[serde(deny_unknown_fields)]
+    pub struct Receipt {
+        pub output_json: String,
+        pub is_error: bool,
+    }
+    #[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema, PartialEq, Eq)]
+    #[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
+    pub enum TaskState {
+        AwaitingApproval,
+        Queued,
+        Leased { lease: Lease },
+        Running { lease: Lease },
+        Uncertain { lease: Lease, reason: String },
+        Succeeded { receipt: Receipt },
+        Failed { receipt: Receipt },
+        Cancelled,
+        Expired,
+    }
+    #[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema, PartialEq, Eq)]
+    pub struct Task {
+        pub id: TaskId,
+        pub key: String,
+        pub actor: String,
+        pub owner: String,
+        pub capability: CapabilityId,
+        pub tool: ToolId,
+        pub generation: u64,
+        pub arguments_json: String,
+        pub ttl_ms: u64,
+        pub units: u64,
+        pub expires_ms: u64,
+        pub attempt: u64,
+        pub state: TaskState,
+    }
+    #[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema, PartialEq, Eq)]
+    #[serde(tag = "resolution", rename_all = "snake_case", deny_unknown_fields)]
+    pub enum Resolution {
+        Retry,
+        Cancel,
+        Record { receipt: Receipt },
+    }
+
+    #[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema, PartialEq, Eq)]
+    #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+    pub enum Action {
+        RegisterTool {
+            tool: Tool,
+        },
+        Grant {
+            grant: Grant,
+        },
+        Revoke {
+            capability: CapabilityId,
+        },
+        Submit {
+            key: String,
+            capability: CapabilityId,
+            tool: ToolId,
+            arguments_json: String,
+            ttl_ms: u64,
+        },
+        Approve {
+            task: TaskId,
+        },
+        Cancel {
+            task: TaskId,
+        },
+        Claim {
+            task: TaskId,
+            lease_ms: u64,
+        },
+        Start {
+            task: TaskId,
+            attempt: u64,
+        },
+        Complete {
+            task: TaskId,
+            attempt: u64,
+            receipt: Receipt,
+        },
+        Uncertain {
+            task: TaskId,
+            attempt: u64,
+            reason: String,
+        },
+        Resolve {
+            task: TaskId,
+            outcome: Resolution,
+        },
+        Tick,
+    }
+
+    pub fn task_id(actor: &str, key: &str) -> TaskId {
+        let mut commitment = Vec::new();
+        commitment.extend_from_slice(actor.as_bytes());
+        commitment.push(0);
+        commitment.extend_from_slice(key.as_bytes());
+        TaskId(super::digest(&commitment))
+    }
+    pub fn action_schema() -> super::Result<serde_json::Value> {
+        serde_json::to_value(schemars::schema_for!(Action)).map_err(super::Error::protocol)
+    }
+}
 const _: () = assert!(
     namespace::valid_organization(DEFAULT_ORGANIZATION),
     "UNION_ORGANIZATION must contain 1-64 lowercase ASCII letters, digits, or hyphens"
