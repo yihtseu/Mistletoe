@@ -1,10 +1,9 @@
 #![cfg(feature = "consensus")]
-#[path = "../support/mod.rs"]
-mod support;
 use authority::journal::{Command, SignedCommand, TrustedCommand};
 use journal::consensus::{Replicated, Store};
 use openraft::{RaftSnapshotBuilder, storage::RaftStateMachine};
 use state::{EmptyDomain, governance::Action};
+use union_tests::support;
 #[tokio::test]
 async fn snapshots_replay_complete_signed_history_and_reject_modified_state_or_missing_audit() {
     let key = identity::Identity::generate();

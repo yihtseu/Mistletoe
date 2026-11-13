@@ -1,5 +1,4 @@
-// OpenRaft trait signatures require its concrete, unboxed error types.
-#![allow(clippy::result_large_err)]
+// Domain errors are converted at the OpenRaft storage boundary.
 use crate::consensus::{Applied, TypeConfig};
 use crate::governance::State;
 use openraft::storage::{LogFlushed, RaftLogStorage, RaftStateMachine};
@@ -236,28 +235,32 @@ impl<D: Domain> Store<D> {
             _lock: Arc::new(lock),
         })
     }
-    async fn update<T>(&self, change: impl FnOnce(&mut Disk<D>) -> R<T>) -> R<T> {
+    async fn update<T>(
+        &self,
+        change: impl FnOnce(&mut Disk<D>) -> crate::Result<T>,
+    ) -> crate::Result<T> {
         let mut guard = self.inner.lock().await;
         let mut next = guard.clone();
         let result = change(&mut next)?;
-        let bytes = serde_json::to_vec(&next).map_err(io)?;
+        let bytes = serde_json::to_vec(&next).map_err(crate::Error::protocol)?;
         if bytes.len() > 64 * 1024 * 1024 {
-            return Err(io(std::io::Error::other("raft store capacity exceeded")));
+            return Err(std::io::Error::other("raft store capacity exceeded").into());
         }
         let parent = self
             .path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or(Path::new("."));
-        let mut file = tempfile::NamedTempFile::new_in(parent).map_err(io)?;
-        file.write_all(&bytes).map_err(io)?;
-        file.as_file().sync_all().map_err(io)?;
-        file.persist(self.path.as_ref()).map_err(|e| io(e.error))?;
+        let mut file = tempfile::NamedTempFile::new_in(parent)?;
+        file.write_all(&bytes)?;
+        file.as_file().sync_all()?;
+        file.persist(self.path.as_ref()).map_err(|e| e.error)?;
         let notify = next.machine.state != guard.machine.state;
         *guard = next;
         if notify {
-            let state_hash =
-                crate::protocol::digest(&serde_json::to_vec(&guard.machine.state).map_err(io)?);
+            let state_hash = crate::protocol::digest(
+                &serde_json::to_vec(&guard.machine.state).map_err(crate::Error::protocol)?,
+            );
             self.events.send_replace(crate::events::Event {
                 revision: guard.machine.state.revision,
                 state_hash,
@@ -265,7 +268,7 @@ impl<D: Domain> Store<D> {
             });
         }
         #[cfg(unix)]
-        File::open(parent).and_then(|f| f.sync_all()).map_err(io)?;
+        File::open(parent).and_then(|f| f.sync_all())?;
         Ok(result)
     }
     pub fn watch(&self) -> tokio::sync::watch::Receiver<crate::events::Event> {
@@ -338,6 +341,7 @@ impl<D: Domain> RaftLogStorage<TypeConfig> for Store<D> {
             Ok(())
         })
         .await
+        .map_err(io)
     }
     async fn read_vote(&mut self) -> R<Option<Vote<u64>>> {
         Ok(self.inner.lock().await.vote)
@@ -348,6 +352,7 @@ impl<D: Domain> RaftLogStorage<TypeConfig> for Store<D> {
             Ok(())
         })
         .await
+        .map_err(io)
     }
     async fn read_committed(&mut self) -> R<Option<LogId<u64>>> {
         Ok(self.inner.lock().await.committed)
@@ -364,7 +369,8 @@ impl<D: Domain> RaftLogStorage<TypeConfig> for Store<D> {
             }
             Ok(())
         })
-        .await?;
+        .await
+        .map_err(io)?;
         callback.log_io_completed(Ok(()));
         Ok(())
     }
@@ -374,17 +380,19 @@ impl<D: Domain> RaftLogStorage<TypeConfig> for Store<D> {
             Ok(())
         })
         .await
+        .map_err(io)
     }
     async fn purge(&mut self, id: LogId<u64>) -> R<()> {
         self.update(|d| {
             if d.purged.is_some_and(|old| old > id) {
-                return Err(io(std::io::Error::other("purge moved backwards")));
+                return Err(std::io::Error::other("purge moved backwards").into());
             }
             d.purged = Some(id);
             d.logs.retain(|index, _| *index > id.index);
             Ok(())
         })
         .await
+        .map_err(io)
     }
     async fn get_log_reader(&mut self) -> Self {
         self.clone()
@@ -393,7 +401,7 @@ impl<D: Domain> RaftLogStorage<TypeConfig> for Store<D> {
 impl<D: Domain> RaftSnapshotBuilder<TypeConfig> for Store<D> {
     async fn build_snapshot(&mut self) -> R<Snapshot<TypeConfig>> {
         self.update(|d| {
-            let data = serde_json::to_vec(&d.machine).map_err(io)?;
+            let data = serde_json::to_vec(&d.machine).map_err(crate::Error::protocol)?;
             let meta = SnapshotMeta {
                 last_log_id: d.machine.applied,
                 last_membership: d.machine.membership.clone(),
@@ -409,6 +417,7 @@ impl<D: Domain> RaftSnapshotBuilder<TypeConfig> for Store<D> {
             })
         })
         .await
+        .map_err(io)
     }
 }
 impl<D: Domain> RaftStateMachine<TypeConfig> for Store<D> {
@@ -452,6 +461,7 @@ impl<D: Domain> RaftStateMachine<TypeConfig> for Store<D> {
             Ok(results)
         })
         .await
+        .map_err(io)
     }
     async fn begin_receiving_snapshot(&mut self) -> R<Box<Cursor<Vec<u8>>>> {
         Ok(Box::new(Cursor::new(Vec::new())))
@@ -470,31 +480,30 @@ impl<D: Domain> RaftStateMachine<TypeConfig> for Store<D> {
             return Err(io(std::io::Error::other("snapshot metadata mismatch")));
         }
         self.update(|d| {
-            machine.validate(&d.genesis, &self.namespace).map_err(io)?;
+            machine.validate(&d.genesis, &self.namespace)?;
             if machine.applied < d.machine.applied {
-                return Err(io(crate::Error::Denied));
+                return Err(crate::Error::Denied);
             }
             {
                 let old = &d.machine.audit;
                 let incoming = &machine.audit;
                 if incoming.baseline != old.baseline
                     || incoming.records.len() < old.records.len()
-                    || serde_json::to_vec(&incoming.records[..old.records.len()]).map_err(io)?
-                        != serde_json::to_vec(&old.records).map_err(io)?
+                    || serde_json::to_vec(&incoming.records[..old.records.len()])
+                        .map_err(crate::Error::protocol)?
+                        != serde_json::to_vec(&old.records).map_err(crate::Error::protocol)?
                 {
-                    return Err(io(crate::Error::Denied));
+                    return Err(crate::Error::Denied);
                 }
             }
             if let Some(old) = &d.machine.identity {
-                let incoming = machine
-                    .identity
-                    .as_ref()
-                    .ok_or_else(|| io(crate::Error::Denied))?;
+                let incoming = machine.identity.as_ref().ok_or(crate::Error::Denied)?;
                 if incoming.records.len() < old.records.len()
-                    || serde_json::to_vec(&incoming.records[..old.records.len()]).map_err(io)?
-                        != serde_json::to_vec(&old.records).map_err(io)?
+                    || serde_json::to_vec(&incoming.records[..old.records.len()])
+                        .map_err(crate::Error::protocol)?
+                        != serde_json::to_vec(&old.records).map_err(crate::Error::protocol)?
                 {
-                    return Err(io(crate::Error::Denied));
+                    return Err(crate::Error::Denied);
                 }
             }
             d.machine = machine;
@@ -505,6 +514,7 @@ impl<D: Domain> RaftStateMachine<TypeConfig> for Store<D> {
             Ok(())
         })
         .await
+        .map_err(io)
     }
     async fn get_current_snapshot(&mut self) -> R<Option<Snapshot<TypeConfig>>> {
         Ok(self.inner.lock().await.snapshot.as_ref().map(|s| Snapshot {

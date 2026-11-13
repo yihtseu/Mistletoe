@@ -1,4 +1,3 @@
-#![allow(dead_code)]
 use authority::protocol::{TrustAction, TrustBusinessBinding, TrustFounder, TrustGenesis};
 use authority::{
     journal::{Command, Journal, SignedCommand, TrustedCommand},

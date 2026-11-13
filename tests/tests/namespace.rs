@@ -1,5 +1,4 @@
-#[path = "../support/mod.rs"]
-mod support;
+use union_tests::support;
 
 use authority::journal::{Command, Journal, SignedCommand, TrustedCommand};
 use identity::{Identity, mcp_envelope as mcp, trust};

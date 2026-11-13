@@ -318,20 +318,23 @@ impl Node {
         let (incoming_tx, incoming) = mpsc::channel(config.max_sessions);
         let catalog = Arc::new(RwLock::new(HashMap::new()));
         let (policy_changes, changes) = watch::channel(());
-        let task = tokio::spawn(run(
-            swarm,
-            rx,
-            addresses_tx,
-            directories,
-            sessions,
-            catalog.clone(),
-            incoming_tx,
-            config.max_sessions,
-            config.bootstrap,
-            changes,
-            config.session_policy,
-            namespace.clone(),
-        ));
+        let task = tokio::spawn(
+            NodeRuntime {
+                swarm,
+                commands: rx,
+                addresses: addresses_tx,
+                directories,
+                sessions,
+                catalog: catalog.clone(),
+                incoming: incoming_tx,
+                max_sessions: config.max_sessions,
+                bootstrap: config.bootstrap,
+                policy_changes: changes,
+                session_policy: config.session_policy,
+                namespace: namespace.clone(),
+            }
+            .run(),
+        );
         let mut node = Self {
             namespace,
             peer,
@@ -623,13 +626,12 @@ fn qualified_address(address: Multiaddr, local: PeerId) -> Multiaddr {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn run(
-    mut swarm: Swarm<Behaviour>,
-    mut commands: mpsc::Receiver<Command>,
+struct NodeRuntime {
+    swarm: Swarm<Behaviour>,
+    commands: mpsc::Receiver<Command>,
     addresses: watch::Sender<Vec<Multiaddr>>,
-    mut directories: libp2p_stream::IncomingStreams,
-    mut sessions: libp2p_stream::IncomingStreams,
+    directories: libp2p_stream::IncomingStreams,
+    sessions: libp2p_stream::IncomingStreams,
     catalog: Catalog,
     incoming: mpsc::Sender<IncomingSession>,
     max_sessions: usize,
@@ -637,192 +639,210 @@ async fn run(
     policy_changes: watch::Receiver<()>,
     session_policy: Option<SessionPolicy>,
     namespace: Namespace,
-) {
-    let local = *swarm.local_peer_id();
-    let permits = Arc::new(Semaphore::new(max_sessions));
-    let handlers = Arc::new(Semaphore::new(max_sessions));
-    let mut tasks = JoinSet::new();
-    let mut pending: HashMap<PeerId, Vec<oneshot::Sender<Result<()>>>> = HashMap::new();
-    type DiscoveryQuery = (oneshot::Sender<Result<Vec<PeerId>>>, HashSet<PeerId>);
-    let mut queries: HashMap<kad::QueryId, DiscoveryQuery> = HashMap::new();
-    let mut advertised: HashMap<ServiceId, String> = HashMap::new();
-    let mut lan_peers: std::collections::BTreeMap<PeerId, Vec<Multiaddr>> =
-        std::collections::BTreeMap::new();
-    let mut compatible_peers = HashSet::new();
-    let mut maintenance = tokio::time::interval(Duration::from_secs(30));
-    loop {
-        tokio::select! {
-            _=maintenance.tick()=>{
-                queries.retain(|_,(sender,_)|!sender.is_closed());
-                for address in &bootstrap {
-                    if let Some(libp2p::multiaddr::Protocol::P2p(peer))=address.iter().last() {
-                        swarm.behaviour_mut().kad.add_address(&peer,address.clone());
-                        if !swarm.is_connected(&peer){let _=swarm.dial(address.clone());}
-                    }
-                }
-                if !bootstrap.is_empty(){let _=swarm.behaviour_mut().kad.bootstrap();}
-            },
-            command = commands.recv() => match command {
-                Some(Command::Dial(address, response)) => {
-                    pending.retain(|_, senders| { senders.retain(|s| !s.is_closed()); !senders.is_empty() });
-                    let Some(libp2p::multiaddr::Protocol::P2p(peer)) = address.iter().last() else {
-                        let _ = response.send(Err(Error::Protocol("dial address must end with /p2p/PEER".into())));
-                        continue;
-                    };
-                    swarm.behaviour_mut().kad.add_address(&peer,address.clone());
-                    if swarm.is_connected(&peer) { let _ = response.send(Ok(())); continue; }
-                    if pending.values().map(Vec::len).sum::<usize>() >= COMMAND_CAPACITY {
-                        let _ = response.send(Err(Error::Capacity)); continue;
-                    }
-                    if let Some(waiting) = pending.get_mut(&peer) { waiting.push(response); continue; }
-                    match swarm.dial(address) {
-                        Ok(()) => { pending.insert(peer, vec![response]); },
-                        Err(error) => { let _ = response.send(Err(network(error))); },
-                    }
-                }
-                Some(Command::Provide(service,response))=>{
-                    let protocol = catalog.read().await.get(&service).map(|s| s.protocol.clone());
-                    let result = if let Some(protocol) = protocol {
-                        if let Some(old) = advertised.insert(service, protocol.clone())
-                            && old != protocol && !advertised.values().any(|p| p == &old) {
-                            swarm.behaviour_mut().kad.stop_providing(&protocol_key(&namespace, &old));
-                        }
-                        swarm.behaviour_mut().kad.start_providing(provider_key(&namespace, service))
-                            .and_then(|_| swarm.behaviour_mut().kad.start_providing(protocol_key(&namespace, &protocol)))
-                            .map(|_| ()).map_err(network)
-                    } else { Err(Error::NotFound) };
-                    let _=response.send(result);
-                }
-                Some(Command::Withdraw(service))=>{
-                    swarm.behaviour_mut().kad.stop_providing(&provider_key(&namespace, service));
-                    if let Some(protocol) = advertised.remove(&service)
-                        && !advertised.values().any(|p| p == &protocol) {
-                        swarm.behaviour_mut().kad.stop_providing(&protocol_key(&namespace, &protocol));
-                    }
-                }
-                Some(Command::Discover(service,response))=>{
+}
+
+impl NodeRuntime {
+    async fn run(self) {
+        let Self {
+            mut swarm,
+            mut commands,
+            addresses,
+            mut directories,
+            mut sessions,
+            catalog,
+            incoming,
+            max_sessions,
+            bootstrap,
+            policy_changes,
+            session_policy,
+            namespace,
+        } = self;
+        let local = *swarm.local_peer_id();
+        let permits = Arc::new(Semaphore::new(max_sessions));
+        let handlers = Arc::new(Semaphore::new(max_sessions));
+        let mut tasks = JoinSet::new();
+        let mut pending: HashMap<PeerId, Vec<oneshot::Sender<Result<()>>>> = HashMap::new();
+        type DiscoveryQuery = (oneshot::Sender<Result<Vec<PeerId>>>, HashSet<PeerId>);
+        let mut queries: HashMap<kad::QueryId, DiscoveryQuery> = HashMap::new();
+        let mut advertised: HashMap<ServiceId, String> = HashMap::new();
+        let mut lan_peers: std::collections::BTreeMap<PeerId, Vec<Multiaddr>> =
+            std::collections::BTreeMap::new();
+        let mut compatible_peers = HashSet::new();
+        let mut maintenance = tokio::time::interval(Duration::from_secs(30));
+        loop {
+            tokio::select! {
+                _=maintenance.tick()=>{
                     queries.retain(|_,(sender,_)|!sender.is_closed());
-                    if queries.len()>=COMMAND_CAPACITY{let _=response.send(Err(Error::Capacity));continue;}
-                    let query=swarm.behaviour_mut().kad.get_providers(service);
-                    queries.insert(query,(response,HashSet::new()));
-                }
-                Some(Command::Peers(response)) => { let _ = response.send(lan_peers.keys().filter(|p| compatible_peers.contains(*p)).copied().collect()); }
-                Some(Command::PeerAddresses(peer, response)) => { let mut all = if compatible_peers.contains(&peer) { lan_peers.get(&peer).cloned().unwrap_or_default() } else { Vec::new() }; all.sort_by_key(|a| !reachable_hint(a)); let _ = response.send(all); }
-                Some(Command::DialPeer(peer, response)) => {
-                    if swarm.is_connected(&peer) { let _ = response.send(Ok(())); continue; }
-                    match swarm.dial(libp2p::swarm::dial_opts::DialOpts::peer_id(peer).build()) {
-                        Ok(()) => { pending.entry(peer).or_default().push(response); }
-                        Err(error) => { let _ = response.send(Err(network(error))); }
-                    }
-                }
-                Some(Command::Listen(address, response)) => { let _ = response.send(swarm.listen_on(address).map(|_| ()).map_err(network)); }
-                Some(Command::External(address)) => { swarm.add_external_address(address); }
-                Some(Command::Shutdown(response)) => {
-                    tasks.abort_all();
-                    let result = timeout(REQUEST_TIMEOUT, async {
-                        while tasks.join_next().await.is_some() {}
-                        while swarm.network_info().connection_counters().num_established() > 0 {
-                            let peers: Vec<_> = swarm.connected_peers().copied().collect();
-                            for peer in peers { let _ = swarm.disconnect_peer_id(peer); }
-                            if swarm.next().await.is_none() { return Err(Error::Stopped); }
+                    for address in &bootstrap {
+                        if let Some(libp2p::multiaddr::Protocol::P2p(peer))=address.iter().last() {
+                            swarm.behaviour_mut().kad.add_address(&peer,address.clone());
+                            if !swarm.is_connected(&peer){let _=swarm.dial(address.clone());}
                         }
-                        Ok(())
-                    }).await.unwrap_or(Err(Error::Timeout));
-                    drop(swarm);
-                    let _ = response.send(result);
-                    return;
-                }
-                None => return,
-            },
-            Some((peer, mut stream)) = directories.next() => {
-                let Ok(permit) = handlers.clone().try_acquire_owned() else { continue; };
-                let catalog = catalog.clone();
-                let mut host_addresses: Vec<String> = addresses.borrow().iter().map(ToString::to_string)
-                    .filter(|a| a.len() <= MAX_DIRECTORY_ADDRESS_BYTES).collect();
-                host_addresses.sort_by_key(|a| !a.contains("/p2p-circuit/"));
-                host_addresses.truncate(MAX_DIRECTORY_ADDRESSES);
-                tasks.spawn(async move {
-                    let _permit = permit;
-                    let result = timeout(REQUEST_TIMEOUT, async {
-                        let _: DirectoryRequest = read_frame(&mut stream).await?;
-                        let mut services: Vec<_> = catalog.read().await.values().map(Service::record).collect();
-                        services.sort_by(|a, b| a.id.cmp(&b.id));
-                        write_frame(&mut stream, &DirectoryResponse { services, addresses: host_addresses }).await
-                    }).await;
-                    if !matches!(result, Ok(Ok(()))) { tracing::debug!(%peer, "directory exchange failed"); }
-                });
-            }
-            Some((peer, stream)) = sessions.next() => {
-                let Ok(permit) = handlers.clone().try_acquire_owned() else { continue; };
-                let (catalog, incoming, permits) = (catalog.clone(), incoming.clone(), permits.clone());
-                let policies = SessionPolicies { changes: policy_changes.clone(), extension: session_policy.clone() };
-                tasks.spawn(async move {
-                    let _permit = permit;
-                    let result = timeout(REQUEST_TIMEOUT, accept_session(peer, local, stream, catalog, incoming, permits, policies)).await;
-                    if !matches!(result, Ok(Ok(()))) { tracing::debug!(%peer, "session negotiation failed"); }
-                });
-            }
-            Some(result) = tasks.join_next(), if !tasks.is_empty() => {
-                if let Err(error) = result { tracing::error!(%error, "protocol task failed"); }
-            }
-            event = swarm.select_next_some() => match event {
-                SwarmEvent::NewListenAddr { address, .. } => {
-                    let address = qualified_address(address, local);
-                    addresses.send_modify(|all| { if !all.contains(&address) { all.push(address.clone()); } });
-                    tracing::info!(%address, "listening");
-                }
-                SwarmEvent::ExpiredListenAddr { address, .. } => {
-                    let address = qualified_address(address, local);
-                    addresses.send_modify(|all| all.retain(|a| a != &address));
-                }
-                SwarmEvent::ListenerClosed { addresses: expired, reason, .. } => {
-                    let expired: Vec<_> = expired.into_iter().map(|a| qualified_address(a, local)).collect();
-                    addresses.send_modify(|all| all.retain(|a| !expired.contains(a)));
-                    if let Err(error) = reason { tracing::warn!(%error, "listener closed"); }
-                }
-                SwarmEvent::ConnectionEstablished { peer_id, .. } => {
-                    if let Some(waiting) = pending.remove(&peer_id) {
-                        for response in waiting { let _ = response.send(Ok(())); }
                     }
-                }
-                SwarmEvent::OutgoingConnectionError { peer_id: Some(peer), error, .. } => {
-                    if let Some(waiting) = pending.remove(&peer) {
-                        for response in waiting { let _ = response.send(Err(network(&error))); }
+                    if !bootstrap.is_empty(){let _=swarm.behaviour_mut().kad.bootstrap();}
+                },
+                command = commands.recv() => match command {
+                    Some(Command::Dial(address, response)) => {
+                        pending.retain(|_, senders| { senders.retain(|s| !s.is_closed()); !senders.is_empty() });
+                        let Some(libp2p::multiaddr::Protocol::P2p(peer)) = address.iter().last() else {
+                            let _ = response.send(Err(Error::Protocol("dial address must end with /p2p/PEER".into())));
+                            continue;
+                        };
+                        swarm.behaviour_mut().kad.add_address(&peer,address.clone());
+                        if swarm.is_connected(&peer) { let _ = response.send(Ok(())); continue; }
+                        if pending.values().map(Vec::len).sum::<usize>() >= COMMAND_CAPACITY {
+                            let _ = response.send(Err(Error::Capacity)); continue;
+                        }
+                        if let Some(waiting) = pending.get_mut(&peer) { waiting.push(response); continue; }
+                        match swarm.dial(address) {
+                            Ok(()) => { pending.insert(peer, vec![response]); },
+                            Err(error) => { let _ = response.send(Err(network(error))); },
+                        }
                     }
-                    tracing::debug!(%peer, %error, "connection failed");
-                }
-                SwarmEvent::Behaviour(BehaviourEvent::Identify(identify::Event::Received { peer_id, info, .. })) => {
-                    if info.protocol_version != namespace.node_protocol() {
-                        compatible_peers.remove(&peer_id);
-                        lan_peers.remove(&peer_id);
-                        swarm.behaviour_mut().kad.remove_peer(&peer_id);
-                        continue;
+                    Some(Command::Provide(service,response))=>{
+                        let protocol = catalog.read().await.get(&service).map(|s| s.protocol.clone());
+                        let result = if let Some(protocol) = protocol {
+                            if let Some(old) = advertised.insert(service, protocol.clone())
+                                && old != protocol && !advertised.values().any(|p| p == &old) {
+                                swarm.behaviour_mut().kad.stop_providing(&protocol_key(&namespace, &old));
+                            }
+                            swarm.behaviour_mut().kad.start_providing(provider_key(&namespace, service))
+                                .and_then(|_| swarm.behaviour_mut().kad.start_providing(protocol_key(&namespace, &protocol)))
+                                .map(|_| ()).map_err(network)
+                        } else { Err(Error::NotFound) };
+                        let _=response.send(result);
                     }
-                    compatible_peers.insert(peer_id);
-                    // Addresses are authenticated claims, not proof of reachability.
-                    for address in info.listen_addrs.into_iter().take(16) {
-                        swarm.add_peer_address(peer_id, address.clone());
-                        if info.protocols.iter().any(|p|p.as_ref()==namespace.kad_protocol()) {swarm.behaviour_mut().kad.add_address(&peer_id,address);}
+                    Some(Command::Withdraw(service))=>{
+                        swarm.behaviour_mut().kad.stop_providing(&provider_key(&namespace, service));
+                        if let Some(protocol) = advertised.remove(&service)
+                            && !advertised.values().any(|p| p == &protocol) {
+                            swarm.behaviour_mut().kad.stop_providing(&protocol_key(&namespace, &protocol));
+                        }
                     }
-                }
-                SwarmEvent::Behaviour(BehaviourEvent::Mdns(mdns::Event::Discovered(peers)))=>{
-                    for (peer,address) in peers.into_iter().take(64){swarm.add_peer_address(peer,address.clone());lan_peers.entry(peer).or_default().push(address);if !swarm.is_connected(&peer) {let _=swarm.dial(libp2p::swarm::dial_opts::DialOpts::peer_id(peer).build());}}
-                }
-                SwarmEvent::Behaviour(BehaviourEvent::Mdns(mdns::Event::Expired(peers)))=>{
-                    for (peer,address) in peers{swarm.behaviour_mut().kad.remove_address(&peer,&address);if let Some(all)=lan_peers.get_mut(&peer){all.retain(|a|a!=&address);if all.is_empty(){lan_peers.remove(&peer);}}}
-                }
-                SwarmEvent::Behaviour(BehaviourEvent::Kad(kad::Event::OutboundQueryProgressed{id,result:kad::QueryResult::GetProviders(result),step,..}))=>{
-                    if let Some((_,peers))=queries.get_mut(&id) && let Ok(kad::GetProvidersOk::FoundProviders{providers,..})=&result {
-                        peers.extend(providers.iter().copied().take(128usize.saturating_sub(peers.len())));
+                    Some(Command::Discover(service,response))=>{
+                        queries.retain(|_,(sender,_)|!sender.is_closed());
+                        if queries.len()>=COMMAND_CAPACITY{let _=response.send(Err(Error::Capacity));continue;}
+                        let query=swarm.behaviour_mut().kad.get_providers(service);
+                        queries.insert(query,(response,HashSet::new()));
                     }
-                    if step.last && let Some((sender,peers))=queries.remove(&id){
-                        let result=if result.is_err()&&peers.is_empty(){Err(Error::Timeout)}else{Ok(peers.into_iter().collect())};
-                        let _=sender.send(result);
+                    Some(Command::Peers(response)) => { let _ = response.send(lan_peers.keys().filter(|p| compatible_peers.contains(*p)).copied().collect()); }
+                    Some(Command::PeerAddresses(peer, response)) => { let mut all = if compatible_peers.contains(&peer) { lan_peers.get(&peer).cloned().unwrap_or_default() } else { Vec::new() }; all.sort_by_key(|a| !reachable_hint(a)); let _ = response.send(all); }
+                    Some(Command::DialPeer(peer, response)) => {
+                        if swarm.is_connected(&peer) { let _ = response.send(Ok(())); continue; }
+                        match swarm.dial(libp2p::swarm::dial_opts::DialOpts::peer_id(peer).build()) {
+                            Ok(()) => { pending.entry(peer).or_default().push(response); }
+                            Err(error) => { let _ = response.send(Err(network(error))); }
+                        }
                     }
+                    Some(Command::Listen(address, response)) => { let _ = response.send(swarm.listen_on(address).map(|_| ()).map_err(network)); }
+                    Some(Command::External(address)) => { swarm.add_external_address(address); }
+                    Some(Command::Shutdown(response)) => {
+                        tasks.abort_all();
+                        let result = timeout(REQUEST_TIMEOUT, async {
+                            while tasks.join_next().await.is_some() {}
+                            while swarm.network_info().connection_counters().num_established() > 0 {
+                                let peers: Vec<_> = swarm.connected_peers().copied().collect();
+                                for peer in peers { let _ = swarm.disconnect_peer_id(peer); }
+                                if swarm.next().await.is_none() { return Err(Error::Stopped); }
+                            }
+                            Ok(())
+                        }).await.unwrap_or(Err(Error::Timeout));
+                        drop(swarm);
+                        let _ = response.send(result);
+                        return;
+                    }
+                    None => return,
+                },
+                Some((peer, mut stream)) = directories.next() => {
+                    let Ok(permit) = handlers.clone().try_acquire_owned() else { continue; };
+                    let catalog = catalog.clone();
+                    let mut host_addresses: Vec<String> = addresses.borrow().iter().map(ToString::to_string)
+                        .filter(|a| a.len() <= MAX_DIRECTORY_ADDRESS_BYTES).collect();
+                    host_addresses.sort_by_key(|a| !a.contains("/p2p-circuit/"));
+                    host_addresses.truncate(MAX_DIRECTORY_ADDRESSES);
+                    tasks.spawn(async move {
+                        let _permit = permit;
+                        let result = timeout(REQUEST_TIMEOUT, async {
+                            let _: DirectoryRequest = read_frame(&mut stream).await?;
+                            let mut services: Vec<_> = catalog.read().await.values().map(Service::record).collect();
+                            services.sort_by(|a, b| a.id.cmp(&b.id));
+                            write_frame(&mut stream, &DirectoryResponse { services, addresses: host_addresses }).await
+                        }).await;
+                        if !matches!(result, Ok(Ok(()))) { tracing::debug!(%peer, "directory exchange failed"); }
+                    });
                 }
-                SwarmEvent::ListenerError { error, .. } => tracing::warn!(%error, "listener failed"),
-                SwarmEvent::Behaviour(event) => tracing::trace!(?event, "network event"),
-                _ => {}
+                Some((peer, stream)) = sessions.next() => {
+                    let Ok(permit) = handlers.clone().try_acquire_owned() else { continue; };
+                    let (catalog, incoming, permits) = (catalog.clone(), incoming.clone(), permits.clone());
+                    let policies = SessionPolicies { changes: policy_changes.clone(), extension: session_policy.clone() };
+                    tasks.spawn(async move {
+                        let _permit = permit;
+                        let result = timeout(REQUEST_TIMEOUT, accept_session(peer, local, stream, catalog, incoming, permits, policies)).await;
+                        if !matches!(result, Ok(Ok(()))) { tracing::debug!(%peer, "session negotiation failed"); }
+                    });
+                }
+                Some(result) = tasks.join_next(), if !tasks.is_empty() => {
+                    if let Err(error) = result { tracing::error!(%error, "protocol task failed"); }
+                }
+                event = swarm.select_next_some() => match event {
+                    SwarmEvent::NewListenAddr { address, .. } => {
+                        let address = qualified_address(address, local);
+                        addresses.send_modify(|all| { if !all.contains(&address) { all.push(address.clone()); } });
+                        tracing::info!(%address, "listening");
+                    }
+                    SwarmEvent::ExpiredListenAddr { address, .. } => {
+                        let address = qualified_address(address, local);
+                        addresses.send_modify(|all| all.retain(|a| a != &address));
+                    }
+                    SwarmEvent::ListenerClosed { addresses: expired, reason, .. } => {
+                        let expired: Vec<_> = expired.into_iter().map(|a| qualified_address(a, local)).collect();
+                        addresses.send_modify(|all| all.retain(|a| !expired.contains(a)));
+                        if let Err(error) = reason { tracing::warn!(%error, "listener closed"); }
+                    }
+                    SwarmEvent::ConnectionEstablished { peer_id, .. } => {
+                        if let Some(waiting) = pending.remove(&peer_id) {
+                            for response in waiting { let _ = response.send(Ok(())); }
+                        }
+                    }
+                    SwarmEvent::OutgoingConnectionError { peer_id: Some(peer), error, .. } => {
+                        if let Some(waiting) = pending.remove(&peer) {
+                            for response in waiting { let _ = response.send(Err(network(&error))); }
+                        }
+                        tracing::debug!(%peer, %error, "connection failed");
+                    }
+                    SwarmEvent::Behaviour(BehaviourEvent::Identify(identify::Event::Received { peer_id, info, .. })) => {
+                        if info.protocol_version != namespace.node_protocol() {
+                            compatible_peers.remove(&peer_id);
+                            lan_peers.remove(&peer_id);
+                            swarm.behaviour_mut().kad.remove_peer(&peer_id);
+                            continue;
+                        }
+                        compatible_peers.insert(peer_id);
+                        // Addresses are authenticated claims, not proof of reachability.
+                        for address in info.listen_addrs.into_iter().take(16) {
+                            swarm.add_peer_address(peer_id, address.clone());
+                            if info.protocols.iter().any(|p|p.as_ref()==namespace.kad_protocol()) {swarm.behaviour_mut().kad.add_address(&peer_id,address);}
+                        }
+                    }
+                    SwarmEvent::Behaviour(BehaviourEvent::Mdns(mdns::Event::Discovered(peers)))=>{
+                        for (peer,address) in peers.into_iter().take(64){swarm.add_peer_address(peer,address.clone());lan_peers.entry(peer).or_default().push(address);if !swarm.is_connected(&peer) {let _=swarm.dial(libp2p::swarm::dial_opts::DialOpts::peer_id(peer).build());}}
+                    }
+                    SwarmEvent::Behaviour(BehaviourEvent::Mdns(mdns::Event::Expired(peers)))=>{
+                        for (peer,address) in peers{swarm.behaviour_mut().kad.remove_address(&peer,&address);if let Some(all)=lan_peers.get_mut(&peer){all.retain(|a|a!=&address);if all.is_empty(){lan_peers.remove(&peer);}}}
+                    }
+                    SwarmEvent::Behaviour(BehaviourEvent::Kad(kad::Event::OutboundQueryProgressed{id,result:kad::QueryResult::GetProviders(result),step,..}))=>{
+                        if let Some((_,peers))=queries.get_mut(&id) && let Ok(kad::GetProvidersOk::FoundProviders{providers,..})=&result {
+                            peers.extend(providers.iter().copied().take(128usize.saturating_sub(peers.len())));
+                        }
+                        if step.last && let Some((sender,peers))=queries.remove(&id){
+                            let result=if result.is_err()&&peers.is_empty(){Err(Error::Timeout)}else{Ok(peers.into_iter().collect())};
+                            let _=sender.send(result);
+                        }
+                    }
+                    SwarmEvent::ListenerError { error, .. } => tracing::warn!(%error, "listener failed"),
+                    SwarmEvent::Behaviour(event) => tracing::trace!(?event, "network event"),
+                    _ => {}
+                }
             }
         }
     }

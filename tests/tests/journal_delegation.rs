@@ -1,5 +1,4 @@
-#[path = "../support/mod.rs"]
-mod support;
+use union_tests::support;
 
 use authority::{
     Error,

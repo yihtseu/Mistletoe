@@ -1,5 +1,4 @@
 // OpenRaft trait signatures require its concrete, unboxed error types.
-#![allow(clippy::result_large_err)]
 use super::{Cluster, Peer, TypeConfig};
 use crate::{
     Error, Node, Result,
@@ -21,8 +20,8 @@ use state::Domain;
 use std::{sync::Arc, time::Duration};
 use tokio::{sync::Semaphore, task::JoinSet, time::timeout};
 const MAX_RPC: usize = crate::journal::MAX_SNAPSHOT;
-type RpcResult<T, E = openraft::error::Infallible> =
-    std::result::Result<T, RPCError<u64, Peer, RaftError<u64, E>>>;
+type RpcError<E = openraft::error::Infallible> = RPCError<u64, Peer, RaftError<u64, E>>;
+type RpcResult<T, E = openraft::error::Infallible> = std::result::Result<T, RpcError<E>>;
 #[derive(Serialize, Deserialize)]
 struct Envelope {
     cluster: String,
@@ -125,7 +124,7 @@ impl Connection {
         &self,
         sender: u64,
         payload: Rpc,
-    ) -> RpcResult<T, E> {
+    ) -> std::result::Result<T, Box<RpcError<E>>> {
         let operation = async {
             let peer: crate::PeerId = self.peer.peer.parse().map_err(super::err)?;
             for address in &self.peer.addresses {
@@ -158,10 +157,10 @@ impl Connection {
         };
         match timeout(Duration::from_secs(10), operation).await {
             Ok(Ok(value)) => {
-                value.map_err(|e| RPCError::RemoteError(RemoteError::new(self.target, e)))
+                value.map_err(|e| Box::new(RPCError::RemoteError(RemoteError::new(self.target, e))))
             }
-            Ok(Err(error)) => Err(RPCError::Unreachable(Unreachable::new(&error))),
-            Err(error) => Err(RPCError::Unreachable(Unreachable::new(&error))),
+            Ok(Err(error)) => Err(Box::new(RPCError::Unreachable(Unreachable::new(&error)))),
+            Err(error) => Err(Box::new(RPCError::Unreachable(Unreachable::new(&error)))),
         }
     }
 }
@@ -171,14 +170,18 @@ impl RaftNetwork<TypeConfig> for Connection {
         req: AppendEntriesRequest<TypeConfig>,
         _option: RPCOption,
     ) -> RpcResult<AppendEntriesResponse<u64>> {
-        self.rpc(req.vote.leader_id.node_id, Rpc::Append(req)).await
+        self.rpc(req.vote.leader_id.node_id, Rpc::Append(req))
+            .await
+            .map_err(|error| *error)
     }
     async fn vote(
         &mut self,
         req: VoteRequest<u64>,
         _option: RPCOption,
     ) -> RpcResult<VoteResponse<u64>> {
-        self.rpc(req.vote.leader_id.node_id, Rpc::Vote(req)).await
+        self.rpc(req.vote.leader_id.node_id, Rpc::Vote(req))
+            .await
+            .map_err(|error| *error)
     }
     async fn install_snapshot(
         &mut self,
@@ -187,6 +190,7 @@ impl RaftNetwork<TypeConfig> for Connection {
     ) -> RpcResult<InstallSnapshotResponse<u64>, InstallSnapshotError> {
         self.rpc(req.vote.leader_id.node_id, Rpc::Snapshot(req))
             .await
+            .map_err(|error| *error)
     }
 }
 pub async fn serve_until<D: Domain>(

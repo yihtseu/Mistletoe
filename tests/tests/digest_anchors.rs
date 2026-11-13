@@ -1,8 +1,7 @@
-#[path = "../support/mod.rs"]
-mod support;
 use authority::journal::{Command, Journal, SignedCommand, TrustedCommand};
 use identity::Identity;
 use state::{EmptyDomain, governance::Action};
+use union_tests::support;
 #[test]
 fn journal_locks_replays_and_rejects_tampering_and_unauthorized_anchors() {
     let admin = Identity::generate();

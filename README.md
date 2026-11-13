@@ -216,17 +216,18 @@ no built-in choices.
 These actions replace the previous domain-specific binding schema; existing
 signed histories need a consumer-owned migration before replay with this version.
 
-The following example is compiled as a `federation` doctest directly from this
+The following example runs as a `federation` doctest directly from this
 README. It creates two identities, constructs a pinned root, starts two nodes,
 registers a service and grants permission through signed identity records,
 synchronizes the second node, and submits a governance command.
 
-```rust,no_run
+```rust
 use federation::prelude::*;
 use protocol::TrustAction;
 use state::governance::Action;
 
-# async fn example() -> Result<()> {
+# #[tokio::main]
+# async fn main() -> Result<()> {
 let founder = Identity::generate();
 let operator = Identity::generate();
 let namespace = Namespace::new("acme", 1)?;
@@ -368,14 +369,7 @@ into an operations request and a journal request back into its signed call.
 The adapter contains no tool catalog or tool-name mapping. The host owns the
 transport, endpoint configuration, mapping policy, and response presentation.
 
-```rust,ignore
-let gateway = mcp::forwarding::Gateway::new(config, relay_node, host_mapping)?;
-let verified = gateway.verify(
-    headers.iter().map(|(name, value)| (name.as_str(), value.as_bytes())),
-    &body,
-)?;
-let response = gateway.forward_ops(&verified, request).await?;
-```
+
 
 `verify` accepts header name/value byte pairs and the original JSON-RPC body.
 `Verified` exposes the principal index, original envelope, digest, and tool;
