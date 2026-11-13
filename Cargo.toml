@@ -1,0 +1,25 @@
+[package]
+name = "agentic-node"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-only"
+
+[dependencies]
+federation = { path = "../union-core/crates/federation" }
+protocol = { package = "federation-protocol", path = "../union-core/crates/protocol" }
+identity = { package = "federation-identity", path = "../union-core/crates/identity" }
+state = { package = "federation-state", path = "../union-core/crates/state" }
+journal = { package = "federation-journal", path = "../union-core/crates/journal" }
+mcp = { package = "federation-mcp", path = "../union-core/crates/mcp" }
+axum = "0.8"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "io-util", "io-std", "signal", "sync", "time", "process"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
+clap = { version = "4", features = ["derive"] }
+uuid = { version = "1", features = ["v4"] }
+multibase = "0.9"
+tempfile = "3"
+
+[lints.rust]
+unsafe_code = "forbid"
