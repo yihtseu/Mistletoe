@@ -226,12 +226,12 @@ pub fn sign_with_namespace(
     Ok(envelope)
 }
 
-pub fn verify_with_namespace(
+/// Verify the envelope's key binding and signature before reading its request body.
+/// Audience, time, digest, admission, and replay checks remain required.
+pub fn verify_signature_with_namespace(
     envelope: &McpEnvelope,
-    now_ms: u64,
-    expected: &Expected<'_>,
     namespace: &protocol::Namespace,
-) -> Result<Verified> {
+) -> Result<()> {
     let (key, signer, signature) = decoded(envelope)?;
     let c = &envelope.claims;
     if key.to_peer_id() != signer {
@@ -240,6 +240,16 @@ pub fn verify_with_namespace(
     if !key.verify(&signing_bytes_with_namespace(c, namespace)?, &signature) {
         return Err(Error::Signature);
     }
+    Ok(())
+}
+pub fn verify_with_namespace(
+    envelope: &McpEnvelope,
+    now_ms: u64,
+    expected: &Expected<'_>,
+    namespace: &protocol::Namespace,
+) -> Result<Verified> {
+    verify_signature_with_namespace(envelope, namespace)?;
+    let c = &envelope.claims;
     if expected.allowed_drift_ms > REPLAY_RETENTION_MS {
         return Err(Error::Time("drift exceeds replay retention"));
     }

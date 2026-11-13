@@ -99,8 +99,11 @@ and a shared `ReplayCache`; verification inserts the nonce only after every chec
 passes. Keep one cache per acceptance boundary; its default capacity is 65,536.
 Clock drift must not exceed the fixed 30-second replay retention after expiry.
 
-Headers use unpadded base64url with a 4 KiB encoded limit. Public keys use
-protobuf Ed25519 keys in standard padded base64; signatures use the same base64
+Headers use unpadded base64url with a 4 KiB encoded limit.
+`verify_signature_with_namespace` lets HTTP hosts reject invalid signatures
+before reading a body. Hosts still check admission, time, audience, request
+commitment, and replay through the complete verifier before dispatch.
+Public keys use protobuf Ed25519 keys in standard padded base64; signatures use the same base64
 alphabet. `identity::mcp_envelope::canonical_request(method, arguments)` is the
 shared commitment constructor. It recursively sorts keys and returns
 `{"method": method, "params": {"arguments": arguments}}`, omitting `arguments`
