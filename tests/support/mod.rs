@@ -103,6 +103,18 @@ impl Identities {
     pub fn root(&self, club: &str) -> Identity {
         self.roots[club].clone()
     }
+    /// Copy the verified identity log to another path; returns the genesis and its pin.
+    pub fn copy_log(&self, path: &std::path::Path) -> (TrustGenesis, String) {
+        let history = self.log.history_since(None).unwrap();
+        let genesis = history.genesis.clone();
+        let pin = trust::TrustState::genesis_digest(&genesis).unwrap();
+        let mut log =
+            TrustLog::open_with_namespace(path, &genesis, &pin, genesis.namespace.clone()).unwrap();
+        for record in history.records {
+            log.append(record).unwrap();
+        }
+        (genesis, pin)
+    }
     pub fn service(&mut self, host: &Identity, service: &str, member: &str, permission: &str) {
         let root = self.root(&self.binding.club);
         self.append(

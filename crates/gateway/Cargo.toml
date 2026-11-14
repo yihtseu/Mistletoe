@@ -1,0 +1,26 @@
+[package]
+name = "gateway"
+version.workspace = true
+edition.workspace = true
+description = "Server-local AI provider execution for federated applications."
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "llm_gateway"
+
+[dependencies]
+protocol = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time", "signal"] }
+futures = { workspace = true }
+reqwest = { workspace = true, features = ["json", "stream"], default-features = true }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[dev-dependencies]
+tempfile = { workspace = true }

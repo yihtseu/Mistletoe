@@ -344,3 +344,66 @@ fn host_clock_tolerance_is_explicit_and_bounded_by_replay_retention() {
     config.allowed_drift_ms = envelope::REPLAY_RETENTION_MS + 1;
     assert!(matches!(Verifier::new(config), Err(Error::BadRequest)));
 }
+
+#[test]
+fn response_body_parses_json_with_bounds_and_id_matching() {
+    let id = json!("req-1");
+    let ok = br#"{"jsonrpc":"2.0","id":"req-1","result":{"value":1}}"#.as_slice();
+    let mut body = ResponseBody::new("application/json; charset=utf-8", 1024, &id).unwrap();
+    assert_eq!(body.feed(&ok[..10]).unwrap(), None);
+    assert_eq!(body.feed(&ok[10..]).unwrap(), None);
+    assert_eq!(body.finish().unwrap(), json!({"value":1}));
+
+    let mut body = ResponseBody::new("application/json", 8, &id).unwrap();
+    assert!(matches!(body.feed(ok), Err(Error::TooLarge)));
+
+    let error = br#"{"jsonrpc":"2.0","id":"req-1","error":{"code":-1,"message":"boom"}}"#;
+    let mut body = ResponseBody::new("application/json", 1024, &id).unwrap();
+    body.feed(error).unwrap();
+    assert!(body.finish().is_err());
+
+    let mismatched = br#"{"jsonrpc":"2.0","id":"other","result":{}}"#;
+    let mut body = ResponseBody::new("application/json", 1024, &id).unwrap();
+    body.feed(mismatched).unwrap();
+    assert!(matches!(body.finish(), Err(Error::Forbidden)));
+}
+
+#[test]
+fn response_body_streams_events_across_chunk_boundaries() {
+    let id = json!("req-2");
+    let message = json!({"jsonrpc":"2.0","id":"req-2","result":{"done":true}});
+    let stream = format!("event: message\ndata: {message}\n\n");
+    let mut body = ResponseBody::new("text/event-stream", 1024, &id).unwrap();
+    assert_eq!(body.feed(&stream.as_bytes()[..7]).unwrap(), None);
+    assert_eq!(
+        body.feed(&stream.as_bytes()[7..]).unwrap(),
+        Some(json!({"done":true}))
+    );
+
+    // A trailing event without a blank-line boundary resolves at end of stream.
+    let stream = format!("event: message\ndata: {message}\n");
+    let mut body = ResponseBody::new("text/event-stream", 1024, &id).unwrap();
+    assert_eq!(body.feed(stream.as_bytes()).unwrap(), None);
+    assert_eq!(body.finish().unwrap(), json!({"done":true}));
+
+    // Notifications may precede the response; malformed events are rejected.
+    let notification = json!({"jsonrpc":"2.0","method":"notifications/progress"});
+    let stream = format!("data: {notification}\n\ndata: {message}\n\n");
+    let mut body = ResponseBody::new("text/event-stream", 1024, &id).unwrap();
+    assert_eq!(
+        body.feed(stream.as_bytes()).unwrap(),
+        Some(json!({"done":true}))
+    );
+    let mut body = ResponseBody::new("text/event-stream", 1024, &id).unwrap();
+    assert!(matches!(body.feed(b"data: {}\n\n"), Err(Error::Forbidden)));
+
+    // Multi-line data joins with newlines; a stream without a response fails at the end.
+    let stream = "data: {\"jsonrpc\":\"2.0\",\ndata: \"id\":\"req-2\",\"result\":{}}\n\n";
+    let mut body = ResponseBody::new("text/event-stream", 1024, &id).unwrap();
+    assert_eq!(body.feed(stream.as_bytes()).unwrap(), Some(json!({})));
+    let mut body = ResponseBody::new("text/event-stream", 1024, &id).unwrap();
+    assert_eq!(body.feed(b"event: message\n").unwrap(), None);
+    assert!(body.finish().is_err());
+
+    assert!(ResponseBody::new("text/plain", 1024, &id).is_err());
+}

@@ -12,15 +12,15 @@ name = "events"
 [features]
 documents = ["dep:node", "dep:tokio"]
 [dependencies]
-node = { package = "federation-node", version = "0.2.0", path = "../node", optional = true }
-tokio = { version = "1", features = ["rt", "time", "sync", "fs"], optional = true }
-state = { package = "federation-state", version = "0.2.0", path = "../state" }
-protocol = { package = "federation-protocol", version = "0.2.0", path = "../protocol" }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+node = { workspace = true, optional = true }
+tokio = { workspace = true, features = ["rt", "time", "sync", "fs"], optional = true }
+state = { workspace = true }
+protocol = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
 [dev-dependencies]
-identity = { package = "federation-identity", version = "0.2.0", path = "../identity" }
-authority = { package = "federation-authority", version = "0.2.0", path = "../authority" }
-tempfile = "3"
+identity = { workspace = true }
+authority = { workspace = true }
+tempfile = { workspace = true }
 [lints.rust]
 unsafe_code = "forbid"

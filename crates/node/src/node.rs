@@ -1165,9 +1165,10 @@ mod session_policy_tests {
                     public_key: key.public_key().encode_protobuf(),
                 }],
             };
-            let directory = LogDirectory(
-                std::env::temp_dir().join(format!("union-session-policy-{}", ServiceId::new())),
-            );
+            let directory = LogDirectory(std::env::temp_dir().join(format!(
+                "federated-core-session-policy-{}",
+                ServiceId::new()
+            )));
             std::fs::create_dir(&directory.0).unwrap();
             let log = TrustLog::open_with_namespace(
                 &directory.0.join("identity.jsonl"),

@@ -11,16 +11,16 @@ rust-version.workspace = true
 name = "federation"
 
 [dependencies]
-protocol = { package = "federation-protocol", version = "0.2.0", path = "../protocol" }
-identity = { package = "federation-identity", version = "0.2.0", path = "../identity" }
-state = { package = "federation-state", version = "0.2.0", path = "../state" }
-journal = { package = "federation-journal", version = "0.2.0", path = "../journal" }
-node = { package = "federation-node", version = "0.2.0", path = "../node" }
-authority = { package = "federation-authority", version = "0.2.0", path = "../authority", features = ["consensus"] }
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
+protocol = { workspace = true }
+identity = { workspace = true }
+state = { workspace = true }
+journal = { workspace = true }
+node = { workspace = true }
+authority = { workspace = true, features = ["consensus"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time"] }
 
 [dev-dependencies]
-tempfile = "3"
+tempfile = { workspace = true }
 
 [lints.rust]
 unsafe_code = "forbid"

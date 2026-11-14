@@ -1,5 +1,5 @@
 [package]
-name = "union-tests"
+name = "federated-core-tests"
 publish = false
 version.workspace = true
 edition.workspace = true
@@ -12,22 +12,24 @@ rust-version.workspace = true
 consensus = ["authority/consensus"]
 
 [dependencies]
-authority = { package = "federation-authority", version = "0.2.0", path = "../crates/authority" }
-journal = { package = "federation-journal", version = "0.2.0", path = "../crates/journal" }
-node = { package = "federation-node", version = "0.2.0", path = "../crates/node" }
-client = { package = "federation-client", version = "0.2.0", path = "../crates/client", features = ["documents", "rooms"] }
-identity = { package = "federation-identity", version = "0.2.0", path = "../crates/identity" }
-state = { package = "federation-state", version = "0.2.0", path = "../crates/state" }
-protocol = { package = "federation-protocol", version = "0.2.0", path = "../crates/protocol" }
+authority = { workspace = true }
+federation = { workspace = true }
+journal = { workspace = true }
+mcp = { workspace = true }
+node = { workspace = true }
+client = { workspace = true, features = ["documents", "rooms"] }
+identity = { workspace = true }
+state = { workspace = true }
+protocol = { workspace = true }
 
-tempfile = "3"
+tempfile = { workspace = true }
 
 [dev-dependencies]
-multibase = "0.9"
-serde_json = "1"
-futures = "0.3"
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "io-util", "sync", "time", "signal"] }
-openraft = { version = "=0.9.25", features = ["serde", "storage-v2"] }
+multibase = { workspace = true }
+serde_json = { workspace = true }
+futures = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net", "io-util", "sync", "time", "signal"] }
+openraft = { workspace = true, features = ["serde", "storage-v2"] }
 
 [lints.rust]
 unsafe_code = "forbid"

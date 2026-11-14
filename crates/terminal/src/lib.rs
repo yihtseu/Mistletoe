@@ -1,5 +1,5 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
-//! Terminal assembly helpers. No application-specific policy lives in union-core.
+//! Terminal assembly helpers. No application-specific policy lives in federated-core.
 use std::{net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result, bail};

@@ -10,9 +10,9 @@ rust-version.workspace = true
 [lib]
 name = "flows"
 [dependencies]
-state = { package = "federation-state", version = "0.2.0", path = "../state" }
-protocol = { package = "federation-protocol", version = "0.2.0", path = "../protocol" }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+state = { workspace = true }
+protocol = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
 [lints.rust]
 unsafe_code = "forbid"

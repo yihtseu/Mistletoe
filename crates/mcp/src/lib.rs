@@ -281,5 +281,110 @@ pub fn request_commitment(request: &Value) -> envelope::Result<Value> {
     }
 }
 
+fn protocol_error(error: impl std::fmt::Display) -> Error {
+    Error::Transport(protocol::Error::protocol(error))
+}
+
+fn rpc_result(body: Value, id: &Value) -> Result<Value> {
+    if body["jsonrpc"] != "2.0" || &body["id"] != id {
+        return Err(Error::Forbidden);
+    }
+    if let Some(error) = body.get("error") {
+        return Err(protocol_error(error));
+    }
+    body.get("result").cloned().ok_or(Error::Forbidden)
+}
+
+/// Incremental parser for MCP response bodies (JSON or event stream), without a transport.
+pub struct ResponseBody {
+    events: bool,
+    max: usize,
+    total: usize,
+    bytes: Vec<u8>,
+    data: Vec<u8>,
+    id: Value,
+}
+impl ResponseBody {
+    /// Select the parser from the response `content-type` header value.
+    pub fn new(content_type: &str, max: usize, id: &Value) -> Result<Self> {
+        let kind = content_type.split(';').next().unwrap_or("").trim();
+        let events = match kind {
+            "application/json" => false,
+            "text/event-stream" => true,
+            _ => {
+                return Err(protocol_error("MCP response content type"));
+            }
+        };
+        Ok(Self {
+            events,
+            max,
+            total: 0,
+            bytes: Vec::new(),
+            data: Vec::new(),
+            id: id.clone(),
+        })
+    }
+
+    /// Feed one transport chunk; a completed matching response ends the stream early.
+    pub fn feed(&mut self, chunk: &[u8]) -> Result<Option<Value>> {
+        self.total = self.total.saturating_add(chunk.len());
+        if self.total > self.max {
+            return Err(Error::TooLarge);
+        }
+        self.bytes.extend_from_slice(chunk);
+        if !self.events {
+            return Ok(None);
+        }
+        while let Some(end) = self.bytes.iter().position(|byte| *byte == b'\n') {
+            let line: Vec<_> = self.bytes.drain(..=end).collect();
+            let line = std::str::from_utf8(&line)
+                .map_err(protocol_error)?
+                .trim_end_matches(['\r', '\n']);
+            if line.is_empty() {
+                if !self.data.is_empty() {
+                    let body: Value = serde_json::from_slice(&self.data).map_err(protocol_error)?;
+                    self.data.clear();
+                    if body.get("id").is_some() {
+                        return rpc_result(body, &self.id).map(Some);
+                    }
+                    if body["jsonrpc"] != "2.0" || !body["method"].is_string() {
+                        return Err(Error::Forbidden);
+                    }
+                }
+            } else if let Some(value) = line.strip_prefix("data:") {
+                if !self.data.is_empty() {
+                    self.data.push(b'\n');
+                }
+                self.data
+                    .extend_from_slice(value.strip_prefix(' ').unwrap_or(value).as_bytes());
+            }
+        }
+        Ok(None)
+    }
+
+    /// End of the response stream; a trailing buffered event still counts.
+    pub fn finish(mut self) -> Result<Value> {
+        if self.events {
+            if !self.bytes.is_empty() {
+                let tail = std::str::from_utf8(&self.bytes).map_err(protocol_error)?;
+                if let Some(value) = tail.strip_prefix("data:") {
+                    if !self.data.is_empty() {
+                        self.data.push(b'\n');
+                    }
+                    self.data
+                        .extend_from_slice(value.strip_prefix(' ').unwrap_or(value).as_bytes());
+                }
+            }
+            if !self.data.is_empty() {
+                let body: Value = serde_json::from_slice(&self.data).map_err(protocol_error)?;
+                return rpc_result(body, &self.id);
+            }
+            return Err(protocol_error("MCP event stream ended before its response"));
+        }
+        let body: Value = serde_json::from_slice(&self.bytes).map_err(protocol_error)?;
+        rpc_result(body, &self.id)
+    }
+}
+
 #[cfg(test)]
 mod tests;

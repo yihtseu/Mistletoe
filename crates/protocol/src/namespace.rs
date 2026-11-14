@@ -31,7 +31,7 @@ pub(crate) const fn valid_organization(o: &str) -> bool {
 }
 impl Namespace {
     /// Returns the compile-time default organization namespace selected by
-    /// `UNION_ORGANIZATION` (default: `jlucraft`), with wire and signing versions 1.
+    /// `FEDERATED_CORE_ORGANIZATION` (default: `jlucraft`), with wire and signing versions 1.
     pub fn builtin() -> Self {
         Self {
             organization: DEFAULT_ORGANIZATION.into(),
@@ -65,42 +65,57 @@ impl Namespace {
     }
     pub fn directory_protocol(&self) -> String {
         format!(
-            "/{}/union/directory/{}",
+            "/{}/federated-core/directory/{}",
             self.organization, self.wire_version
         )
     }
     pub fn governance_protocol(&self) -> String {
         format!(
-            "/{}/union/application/{}",
+            "/{}/federated-core/application/{}",
             self.organization, self.wire_version
         )
     }
     pub fn events_protocol(&self) -> String {
         format!(
-            "/{}/union/application-events/{}",
+            "/{}/federated-core/application-events/{}",
             self.organization, self.wire_version
         )
     }
     pub fn raft_protocol(&self) -> String {
-        format!("/{}/union/raft/{}", self.organization, self.wire_version)
+        format!(
+            "/{}/federated-core/raft/{}",
+            self.organization, self.wire_version
+        )
     }
     pub fn session_protocol(&self) -> String {
-        format!("/{}/union/session/{}", self.organization, self.wire_version)
+        format!(
+            "/{}/federated-core/session/{}",
+            self.organization, self.wire_version
+        )
     }
     pub fn documents_protocol(&self) -> String {
         format!(
-            "/{}/union/documents/{}",
+            "/{}/federated-core/documents/{}",
             self.organization, self.wire_version
         )
     }
     pub fn trust_protocol(&self) -> String {
-        format!("/{}/union/trust/{}", self.organization, self.wire_version)
+        format!(
+            "/{}/federated-core/trust/{}",
+            self.organization, self.wire_version
+        )
     }
     pub fn kad_protocol(&self) -> String {
-        format!("/{}/union/kad/{}", self.organization, self.wire_version)
+        format!(
+            "/{}/federated-core/kad/{}",
+            self.organization, self.wire_version
+        )
     }
     pub fn node_protocol(&self) -> String {
-        format!("/{}/union/{}", self.organization, self.wire_version)
+        format!(
+            "/{}/federated-core/{}",
+            self.organization, self.wire_version
+        )
     }
     pub fn notifications_protocol(&self) -> String {
         format!("/{}/notifications/{}", self.organization, self.wire_version)
@@ -146,7 +161,7 @@ impl Namespace {
     }
     pub fn trust_signing_domain(&self) -> Vec<u8> {
         format!(
-            "{}/union/trust/{}\0",
+            "{}/federated-core/trust/{}\0",
             self.organization, self.signing_version
         )
         .into_bytes()
@@ -221,31 +236,40 @@ mod tests {
     #[test]
     fn jlucraft_namespace_golden_bytes() {
         let n = Namespace::new("jlucraft", 1).unwrap();
-        assert_eq!(n.kad_protocol().as_bytes(), b"/jlucraft/union/kad/1");
-        assert_eq!(n.node_protocol().as_bytes(), b"/jlucraft/union/1");
+        assert_eq!(
+            n.kad_protocol().as_bytes(),
+            b"/jlucraft/federated-core/kad/1"
+        );
+        assert_eq!(n.node_protocol().as_bytes(), b"/jlucraft/federated-core/1");
         assert_eq!(
             n.directory_protocol().as_bytes(),
-            b"/jlucraft/union/directory/1"
+            b"/jlucraft/federated-core/directory/1"
         );
         assert_eq!(
             n.governance_protocol().as_bytes(),
-            b"/jlucraft/union/application/1"
+            b"/jlucraft/federated-core/application/1"
         );
         assert_eq!(
             n.events_protocol().as_bytes(),
-            b"/jlucraft/union/application-events/1"
+            b"/jlucraft/federated-core/application-events/1"
         );
-        assert_eq!(n.raft_protocol().as_bytes(), b"/jlucraft/union/raft/1");
+        assert_eq!(
+            n.raft_protocol().as_bytes(),
+            b"/jlucraft/federated-core/raft/1"
+        );
         assert_eq!(n.ops_protocol().as_bytes(), b"jlucraft/federated-ops/1");
         assert_eq!(
             n.session_protocol().as_bytes(),
-            b"/jlucraft/union/session/1"
+            b"/jlucraft/federated-core/session/1"
         );
         assert_eq!(
             n.documents_protocol().as_bytes(),
-            b"/jlucraft/union/documents/1"
+            b"/jlucraft/federated-core/documents/1"
         );
-        assert_eq!(n.trust_protocol().as_bytes(), b"/jlucraft/union/trust/1");
+        assert_eq!(
+            n.trust_protocol().as_bytes(),
+            b"/jlucraft/federated-core/trust/1"
+        );
         assert_eq!(
             n.notifications_protocol().as_bytes(),
             b"/jlucraft/notifications/1"
@@ -257,21 +281,24 @@ mod tests {
             n.governance_trusted_domain(),
             b"jlucraft/governance/trusted/1\0"
         );
-        assert_eq!(n.trust_signing_domain(), b"jlucraft/union/trust/1\0");
+        assert_eq!(
+            n.trust_signing_domain(),
+            b"jlucraft/federated-core/trust/1\0"
+        );
         assert_eq!(n.protocol_key("p").as_bytes(), b"jlucraft/protocol/p");
         assert_eq!(n.service_key("s").as_bytes(), b"jlucraft/service/s");
     }
     #[test]
     fn default_organization_is_jlucraft_without_override() {
-        if option_env!("UNION_ORGANIZATION").is_none() {
+        if option_env!("FEDERATED_CORE_ORGANIZATION").is_none() {
             assert_eq!(DEFAULT_ORGANIZATION, "jlucraft");
         }
     }
     #[test]
     fn custom_namespace_changes_protocols_keys_and_domains() {
         let n = Namespace::new("acme", 7).unwrap();
-        assert_eq!(n.node_protocol(), "/acme/union/7");
-        assert_eq!(n.kad_protocol(), "/acme/union/kad/7");
+        assert_eq!(n.node_protocol(), "/acme/federated-core/7");
+        assert_eq!(n.kad_protocol(), "/acme/federated-core/kad/7");
         assert_eq!(n.protocol_key("p"), "acme/wire/7/protocol/p");
         assert_eq!(n.service_key("s"), "acme/wire/7/service/s");
         assert_eq!(n.mcp_envelope_domain(), b"acme/mcp/envelope/1\0");
@@ -279,7 +306,7 @@ mod tests {
             n.governance_trusted_domain(),
             b"acme/governance/trusted/1\0"
         );
-        assert_eq!(n.trust_signing_domain(), b"acme/union/trust/1\0");
+        assert_eq!(n.trust_signing_domain(), b"acme/federated-core/trust/1\0");
         assert_eq!(
             n.resolve_protocol(GOVERNANCE_PROTOCOL),
             n.governance_protocol()

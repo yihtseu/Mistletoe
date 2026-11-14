@@ -1,20 +1,16 @@
-# Shared federation libraries
+# Federated Core
 
-A library-only Cargo workspace for JLUCraft identity, protocol, governance, networking, organization workflows, activity points, AI requests, and terminal runtime.
+An independent permissioned agentic MCP system with shared identity, protocol, governance, consensus, and execution libraries.
 
 ## Setup and structure
 
-The protocol schema is defined in `crates/protocol/src/lib.rs`. Libraries live in `crates/`; cross-library acceptance inputs live in `tests/`. `events` provides office records and `client` provides general native clients. This library workspace builds and validates independently. JLUCraft's game products use the central skin station and do not consume these libraries.
+The node executable and libraries live together in `crates/`. `crates/agentic` assembles the shared federation, identity, state, journal, and MCP libraries directly. The protocol schema is defined in `crates/protocol/src/lib.rs`; deterministic agentic rules live in `crates/state`. Cross-library integration tests live in `tests/`, and the live node workflow lives in `crates/agentic/tests/`. This checkout supplies the complete system.
 
 ## Packages and versions
 
-The twelve library packages share version `0.2.0`, Rust edition 2024, and the
-workspace license and repository metadata. The minimum Rust version is `1.89.0`,
-inferred from the highest declared requirement in the current locked dependency
-graph, `uuid 1.28.0`. Validation uses Rust `1.99.1`; the minimum toolchain has not
-been tested separately.
+Every package inherits the root workspace version, Rust edition, license, and repository metadata. Dependency coordinates and versions are declared once in `[workspace.dependencies]`; members inherit them and select their required features. One root `Cargo.lock` covers the complete system.
 
-| Package | Rust library name |
+| Package | Target |
 | --- | --- |
 | `federation-protocol` | `protocol` |
 | `federation-identity` | `identity` |
@@ -25,33 +21,12 @@ been tested separately.
 | `federation-client` | `client` |
 | `federation-events` | `events` |
 | `federation-flows` | `flows` |
-| `federation-llm-gateway` | `llm_gateway` |
-| `federation-terminal-runtime` | `terminal_runtime` |
+| `gateway` | `llm_gateway` |
+| `terminal` | `terminal_runtime` |
 | `federation` | `federation` |
+| `agentic` | `agentic` library and `agentic` executable |
 
-Package names identify crates.io artifacts; `[lib].name` preserves existing Rust
-imports. Keep the dependency key as the existing name and select the package
-For a sibling checkout, use:
-
-```toml
-[dependencies]
-protocol = { package = "federation-protocol", version = "0.2.0", path = "../union-core/crates/protocol" }
-federation = { version = "0.2.0", path = "../union-core/crates/federation" }
-```
-
-This keeps `use protocol::Namespace` and `use federation::Federation` unchanged.
-The path selects local source, while the version checks compatibility and remains
-in the packaged dependency declaration. For registry use, omit `path` and retain
-the dependency key, package, and version. Hyphenated dependency keys such as
-`llm-gateway` are spelled with underscores in Rust imports.
-
-Library releases move together using the shared workspace version. During the
-`0.2` series, compatible fixes use patch versions and incompatible API changes
-advance the minor version. Internal library dependencies carry the same version
-requirement as the workspace release. `union-tests` is the acceptance harness,
-keeps its existing package name, and is excluded from the library release set.
-Release validation does not publish packages. The existing GPL-3.0 `LICENSE`
-file must be reconciled with the MIT package metadata before actual publication.
+Existing Rust library import names remain in use throughout the workspace. The executable shares the same release and uses the root GPL-3.0-only license.
 
 ## Protocol namespaces
 
@@ -61,7 +36,8 @@ or hyphens. Both versions must be positive. `Namespace::builtin()` in code
 selects the compile-time default organization namespace; `Namespace` has no `Default` implementation.
 Wire versions select transport protocols and KAD keys. Signing versions select
 all three signature domains and default to 1 independently of the wire version.
-The existing protocol constants retain the original JLUCraft bytes.
+The protocol constants use the `federated-core` protocol family under the
+configured organization.
 
 `TrustGenesis.namespace` is the federation identity and is included in its
 canonical JSON digest. There is no separate genesis federation string. Identity
@@ -85,8 +61,8 @@ identity logs, governance journals, and offline signatures. Implicit namespace
 variants have been removed. Upgrading only the wire version preserves signature
 domains and signed payload bytes; it does not rewrite a pinned genesis.
 
-The build variable `UNION_ORGANIZATION` selects the compiled default organization,
-which is `jlucraft` when unset; without an override, protocol bytes remain unchanged.
+The build variable `FEDERATED_CORE_ORGANIZATION` selects the compiled default
+organization, which is `jlucraft` when unset.
 This setting applies to `Namespace::builtin()` and the exported protocol constants.
 All consumer repositories must build with the same value. These sentinel constants
 are rewritten by `resolve_protocol` at the node boundary to the configured namespace.
@@ -156,8 +132,8 @@ Select one validation channel for a batch and reuse successful results for uncha
 ```sh
 python3 scripts/check-layers.py
 cargo fmt --check
-cargo clippy --all-targets --locked -- -D warnings
-cargo test --locked
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
 ```
 
 Read [AGENTS.md](AGENTS.md) before making changes.
@@ -369,8 +345,197 @@ key, and supplies verified identity history from the node. `response` and
 `identity_history` support local signing without sending an agent key to a node.
 The federation integration test runs three voters through agent submission,
 approval, competing executors, receipts, leader replacement, and restart.
-The independent `agentic-node` repository supplies the executable service and
-local signing bridge; this workspace remains library-only.
+The `agentic` workspace member supplies the executable service and local
+signing bridge described below.
+
+The node carries two deliberately separate network surfaces. Federation-internal
+traffic — discovery, admission, consensus, and replicated governance — runs on
+the shared libp2p transport from `federation-node`. The MCP protocol surface is
+HTTP: the node serves signed tool requests over a loopback listener and calls
+operator-configured MCP upstreams as a client. MCP message framing lives in
+`protocol`, signed-envelope verification and response parsing live in
+`federation-mcp`, and the executable keeps only the HTTP and stdio transport
+glue.
+
+## Node service
+
+Build the complete workspace from its root:
+
+```sh
+cargo build --workspace --locked
+```
+
+The executable is `target/debug/agentic`. To install the command used in the
+examples below, run `cargo install --locked --path crates/agentic`.
+Agent reasoning and agent private keys stay in the local environment; nodes own
+their executor keys and call operator-configured MCP upstreams.
+
+### Establish a network
+
+Keep keys, configuration, and node data outside the checkout, for example under
+`~/.local/share/agentic`. Create the parent directory first. Key files are
+created with mode 0600 and never overwritten. Node data directories use mode
+0700. The CLI prints public identity information after key creation.
+
+```sh
+agentic keygen --output /absolute/private/founder.key
+agentic keygen --output /absolute/private/agent.key
+```
+
+Create a JSON array of voter multiaddresses, with each address ending in its
+node's peer ID. Use 1, 3, 5, or 7 distinct voters. For example:
+
+```json
+["/ip4/127.0.0.1/tcp/4101/p2p/FOUNDER_PEER_ID"]
+```
+
+Create the signed network manifest, then enroll each additional voter and agent
+as a separate member before starting the network:
+
+```sh
+agentic genesis --key /absolute/private/founder.key \
+  --organization agents --group operators \
+  --voters /absolute/private/voters.json --output /absolute/private/network.json
+agentic enroll --manifest /absolute/private/network.json \
+  --owner-key /absolute/private/founder.key --member-key /absolute/private/agent.key
+```
+
+The founding ceremony signs membership with both the chair key and the new member
+key. The manifest contains public keys and signed records. Distribute it to all
+voters and bridges and review the genesis pin through an independent channel.
+Distribute each private key only to its owner. `enroll` edits the initial manifest
+for a network that has not started. Live governance uses signed identity records.
+The CLI creates one founding chair; the existing signed governance actions can add
+chairs and change the recovery quorum.
+
+### Run nodes
+
+Each node configuration has these fields:
+
+```json
+{
+  "manifest": {},
+  "key_file": "/absolute/private/node.key",
+  "data_dir": "/absolute/private/node-data",
+  "listen": "127.0.0.1:4201",
+  "p2p_listen": ["/ip4/0.0.0.0/tcp/4101"],
+  "upstreams": {
+    "office": {
+      "url": "https://tools.example.com/mcp",
+      "tools": ["create_ticket"],
+      "bearer_file": "/absolute/private/office.token"
+    }
+  }
+}
+```
+
+Replace the empty `manifest` object with the complete network manifest. All nodes
+use the same manifest, service audience, and voter set. Each node uses its own key,
+data directory, listeners, and upstream credentials. `bearer_file` may be `null`;
+when present it must have mode 0600. The configured service and tool list constrain
+every on-chain tool registration at the execution boundary.
+
+```sh
+agentic serve --config /absolute/private/node.json --initialize
+```
+
+Use `--initialize` once, on the chosen initial voter of a new network. Start other
+voters and restart existing voters without it. Raft requires a majority to commit.
+Its crash-fault model assumes admitted voters follow the protocol. Changes to
+voter membership after creation are not exposed by this executable.
+
+HTTP listens only on loopback. Put a TLS reverse proxy in front of `/mcp` for
+remote agents. Remote endpoints require HTTPS; numeric loopback addresses may use
+HTTP. Upstream MCP tool responses may use JSON or request-scoped SSE. Redirects are rejected.
+Browser Origin requests are rejected. Every node request requires a signed,
+time-bound, audience-bound envelope and a unique nonce. The HTTP protocol version,
+method, and tool headers must match the JSON-RPC request.
+Replay storage is isolated by member, including all of that member's devices.
+`replay_member_capacity` defaults to 256 live nonces per member. A node retains
+up to 256 active member caches; idle caches expire after all retained nonces.
+Quota exhaustion returns HTTP 429 without evicting live entries.
+
+### Connect an agent
+
+A local bridge configuration contains the network manifest, the agent's own key,
+the selected node URL, and that node's peer ID:
+
+```json
+{
+  "manifest": {},
+  "key_file": "/absolute/private/agent.key",
+  "endpoint": "https://node.example.com/mcp",
+  "node_peer": "NODE_PEER_ID"
+}
+```
+
+Configure the agent's stdio MCP server command as:
+
+```sh
+agentic bridge --config /absolute/private/bridge.json
+```
+
+The bridge exposes `agent_state`, `agent_apply`, and `agent_execute`.
+`agent_apply` accepts the action JSON Schema generated from `protocol::agentic`.
+It reads the current chain and signed identity history, signs the action locally,
+and submits it. A concurrent head change requires fetching state and submitting
+again. Task submission keys deduplicate repeated submissions by the same signer.
+Use `agent_state` to observe the committed result.
+
+The owner first registers a tool with its executor keys and permitted owner member
+IDs, then grants an agent a set of tools, lifetime, call budget, unit budget, and
+fixed argument fields. Agents submit tasks using these grants. A tool can require
+owner approval. `agent_execute` takes `{"task":"TASK_ID"}` and asks the selected
+node to execute it. The node must be a permitted executor. An execution
+request waits for the execution outcome and returns the task state. Local
+configuration and executor errors are returned before a claim. The owned execution
+job continues if the caller disconnects; subsequent state reads show its result.
+
+For manual administration, `apply --config FILE --action ACTION.json` uses the same
+local signing path. `call --config FILE --tool NAME --arguments INPUT.json` invokes
+a node tool. The node-facing application tools are `application_snapshot`,
+`application_submit`, and `task_execute`.
+
+### Governance and recovery
+
+Use `draft --config FILE --action TRUST_ACTION.json --output RECORD.json` to draft
+and sign a live identity action. Other signers use
+`cosign --key KEY --manifest NETWORK.json --input RECORD.json --output SIGNED.json`.
+Publish the completed record with `call --tool identity_append` and the record as
+the arguments file. Publish to each voter, or request `identity_sync` with
+`{"peer":"CURRENT_VOTER_PEER_ID"}` on the other voters. Each voter verifies the
+signed history; a stale voter rejects business requests. Coordinate identity
+updates before submitting new application actions. Membership and device
+revocations propagate through this same signed history.
+
+Identity freshness defaults to five minutes after startup, synchronization, or host
+confirmation; `identity_lease_ms` configures that interval. There is no automatic
+business expiry timer. Use `identity_sync`
+against a current voter. For an expired host, its own node key can call
+`identity_status`, review its `history` against the other voters, then call
+`identity_confirm` with the returned `checkpoint`
+`{"genesis":"PIN","sequence":0,"head":"HEAD"}`. A concurrent head change
+rejects confirmation. This is an operator assertion of currentness; the host key
+is an administration credential. Use it only in a protected local operator bridge.
+
+The executor commits a claim and a start before making an external call. It saves
+an execution intent and the received result durably in the private outbox. The
+remaining lease must cover the external timeout and a commit margin before
+dispatch. It can republish a saved receipt while its lease remains active by
+requesting execution again. After expiry, that request returns `saved_receipt` for
+the owner to record through `Resolve`. A request interrupted
+without a receipt becomes uncertain and is never automatically dispatched again.
+After restart, `agent_execute` reconciles the named task. `Tick` advances expiry
+and changes an expired running lease to uncertain. The grant owner resolves an
+uncertain task by recording a result, canceling it, or granting another attempt.
+Each new attempt spends another call and unit reservation. Revocation blocks
+starting new work; an external operation already started may still complete.
+
+Arguments and receipts are replicated to permissioned members. Put external
+credentials in node configuration, and use task fields only for data intended for
+the ledger. The core bounds tools, grants, tasks, and individual JSON payloads;
+this implementation retains task history and has no archival operation.
+
 
 ## MCP gateway configuration
 

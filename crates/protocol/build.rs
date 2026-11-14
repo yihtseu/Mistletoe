@@ -1,6 +1,6 @@
 //! Compile-time default federation organization.
 const DEFAULT_ORGANIZATION: &str = "jlucraft";
-const INPUT: &str = "UNION_ORGANIZATION";
+const INPUT: &str = "FEDERATED_CORE_ORGANIZATION";
 
 fn main() -> Result<(), String> {
     println!("cargo:rerun-if-env-changed={INPUT}");

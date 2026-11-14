@@ -1,3 +1,4 @@
+use federated_core_tests::support;
 use identity::{Identity, trust::TrustState};
 use journal::{journal::Journal, trust::TrustLog};
 use node::{Node, NodeConfig};
@@ -7,7 +8,6 @@ use protocol::{
 use state::{EmptyDomain, State};
 use std::{sync::Arc, time::Duration};
 use tokio::sync::Mutex;
-use union_tests::support;
 
 #[tokio::test]
 async fn identity_genesis_discovery_round_trips_and_bypasses_the_stale_view_gate() {

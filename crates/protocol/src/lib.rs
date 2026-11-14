@@ -61,7 +61,7 @@ use futures::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use prost::Message;
 use sha2::{Digest, Sha256};
 
-/// Default organization compiled in through `UNION_ORGANIZATION` (default `jlucraft`).
+/// Default organization compiled in through `FEDERATED_CORE_ORGANIZATION` (default `jlucraft`).
 macro_rules! organization {
     () => {
         env!("FEDERATION_PROTOCOL_ORGANIZATION")
@@ -103,6 +103,77 @@ pub fn validate_mcp_metadata(request: &serde_json::Value) -> Result<()> {
         return Err(Error::protocol("invalid MCP request metadata"));
     }
     Ok(())
+}
+
+pub fn mcp_request(
+    id: serde_json::Value,
+    client: &str,
+    version: &str,
+    method: &str,
+    mut params: serde_json::Value,
+) -> serde_json::Value {
+    params["_meta"] = mcp_metadata(client, version);
+    serde_json::json!({"jsonrpc":"2.0","id":id,"method":method,"params":params})
+}
+pub fn mcp_success(id: serde_json::Value, result: serde_json::Value) -> serde_json::Value {
+    serde_json::json!({"jsonrpc":"2.0","id":id,"result":result})
+}
+pub fn mcp_failure(id: serde_json::Value, code: i64, message: &str) -> serde_json::Value {
+    serde_json::json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}})
+}
+pub fn mcp_version_error(request: &serde_json::Value) -> Option<serde_json::Value> {
+    let requested = request["params"]["_meta"][MCP_VERSION_META].as_str();
+    if requested == Some(MCP_PROTOCOL_VERSION) {
+        return None;
+    }
+    let mut error = mcp_failure(
+        request
+            .get("id")
+            .cloned()
+            .unwrap_or(serde_json::Value::Null),
+        -32022,
+        "unsupported protocol version",
+    );
+    error["error"]["data"] =
+        serde_json::json!({"supported":[MCP_PROTOCOL_VERSION],"requested":requested});
+    Some(error)
+}
+pub fn mcp_tool_result(value: serde_json::Value) -> serde_json::Value {
+    serde_json::json!({"content":[],"structuredContent":value,"isError":false})
+}
+pub fn mcp_discover(name: &str, version: &str) -> serde_json::Value {
+    serde_json::json!({"resultType":"complete","supportedVersions":[MCP_PROTOCOL_VERSION],"capabilities":{"tools":{}},"_meta":{"io.modelcontextprotocol/serverInfo":{"name":name,"version":version}}})
+}
+pub fn mcp_tool(
+    name: &str,
+    description: &str,
+    input_schema: serde_json::Value,
+) -> serde_json::Value {
+    serde_json::json!({"name":name,"description":description,"inputSchema":input_schema})
+}
+pub fn mcp_request_method(request: &serde_json::Value) -> Result<&str> {
+    validate_mcp_metadata(request)?;
+    if !request
+        .get("id")
+        .is_some_and(|id| id.is_string() || id.is_i64() || id.is_u64())
+    {
+        return Err(Error::Denied);
+    }
+    request
+        .get("method")
+        .and_then(serde_json::Value::as_str)
+        .ok_or(Error::Denied)
+}
+pub fn mcp_tool_call(request: &serde_json::Value) -> Result<(&str, serde_json::Value)> {
+    let name = request["params"]["name"].as_str().ok_or(Error::Denied)?;
+    let arguments = request["params"]
+        .get("arguments")
+        .cloned()
+        .unwrap_or_else(|| serde_json::json!({}));
+    if !arguments.is_object() {
+        return Err(Error::Denied);
+    }
+    Ok((name, arguments))
 }
 
 /// Agentic execution contracts. State transitions live in federation-state.
@@ -288,19 +359,21 @@ pub mod agentic {
 }
 const _: () = assert!(
     namespace::valid_organization(DEFAULT_ORGANIZATION),
-    "UNION_ORGANIZATION must contain 1-64 lowercase ASCII letters, digits, or hyphens"
+    "FEDERATED_CORE_ORGANIZATION must contain 1-64 lowercase ASCII letters, digits, or hyphens"
 );
 
-pub const KAD_PROTOCOL: &str = concat!("/", organization!(), "/union/kad/1");
-pub const NODE_PROTOCOL: &str = concat!("/", organization!(), "/union/1");
+pub const KAD_PROTOCOL: &str = concat!("/", organization!(), "/federated-core/kad/1");
+pub const NODE_PROTOCOL: &str = concat!("/", organization!(), "/federated-core/1");
 pub const GOVERNANCE_TRUSTED_DOMAIN: &[u8] =
     concat!(organization!(), "/governance/trusted/1\0").as_bytes();
-pub const DIRECTORY_PROTOCOL: &str = concat!("/", organization!(), "/union/directory/1");
-pub const GOVERNANCE_PROTOCOL: &str = concat!("/", organization!(), "/union/application/1");
-pub const EVENTS_PROTOCOL: &str = concat!("/", organization!(), "/union/application-events/1");
-pub const RAFT_PROTOCOL: &str = concat!("/", organization!(), "/union/raft/1");
+pub const DIRECTORY_PROTOCOL: &str = concat!("/", organization!(), "/federated-core/directory/1");
+pub const GOVERNANCE_PROTOCOL: &str =
+    concat!("/", organization!(), "/federated-core/application/1");
+pub const EVENTS_PROTOCOL: &str =
+    concat!("/", organization!(), "/federated-core/application-events/1");
+pub const RAFT_PROTOCOL: &str = concat!("/", organization!(), "/federated-core/raft/1");
 pub const OPS_PROTOCOL: &str = concat!(organization!(), "/federated-ops/1");
-pub const SESSION_PROTOCOL: &str = concat!("/", organization!(), "/union/session/1");
+pub const SESSION_PROTOCOL: &str = concat!("/", organization!(), "/federated-core/session/1");
 pub const MAX_FRAME: usize = 64 * 1024;
 pub const MAX_SERVICE_METADATA: usize = 512;
 pub const MAX_DIRECTORY_ADDRESSES: usize = 8;
@@ -428,7 +501,7 @@ pub struct LlmAttachment {
     pub data: String,
 }
 /// Game-independent instance binding, consumed by external adapters.
-pub const GAME_SESSION_FILE: &str = "union-game-session.json";
+pub const GAME_SESSION_FILE: &str = "federated-core-game-session.json";
 pub const GAME_ADAPTER_VERSION: u32 = 1;
 /// Maximum number of player entries in one game activity report, inclusive.
 pub const MAX_REPORT_PLAYERS: usize = 256;
@@ -486,7 +559,7 @@ pub enum LlmFrame {
 }
 
 /// Identity-authorized, content-addressed documents.
-pub const DOCUMENT_PROTOCOL: &str = concat!("/", organization!(), "/union/documents/1");
+pub const DOCUMENT_PROTOCOL: &str = concat!("/", organization!(), "/federated-core/documents/1");
 #[derive(Clone, PartialEq, Message)]
 pub struct DocumentRequest {
     #[prost(string, tag = "1")]
@@ -1204,8 +1277,9 @@ pub enum FileNode {
 }
 
 /// Unified, explicitly revoked federation identity history. No qualification expires.
-pub const TRUST_PROTOCOL: &str = concat!("/", organization!(), "/union/trust/1");
-pub const TRUST_SIGNING_DOMAIN: &[u8] = concat!(organization!(), "/union/trust/1\0").as_bytes();
+pub const TRUST_PROTOCOL: &str = concat!("/", organization!(), "/federated-core/trust/1");
+pub const TRUST_SIGNING_DOMAIN: &[u8] =
+    concat!(organization!(), "/federated-core/trust/1\0").as_bytes();
 pub const MAX_TRUST_RECORD: usize = 48 * 1024;
 pub const MAX_TRUST_PAGE: usize = 64;
 
