@@ -594,6 +594,28 @@ the SP1 succinct toolchain via `sp1up`):
 scripts/check-zkvm.sh
 ```
 
+Empirical artifacts reproduce through the `sandbox` crate: a
+network-restricted (user/net namespace when available, scrubbed environment
+otherwise) runner executes a build matrix across compiler flag sets and
+records per-cell outcomes with deterministic evidence digests, so environment
+fragility and undefined behavior surface as `failed` cells rather than
+silently passing. Empirical claims cross-check through the `crosscheck` crate:
+per-source AI review jobs flow through `flows` and the `gateway` LLM provider,
+aggregating into auditable evidence reports whose support/contradict conflicts
+map to the research layer's `uncertain` state; a failing provider marks the
+source inconclusive and never retries inside one report.
+
+The `indexer` crate keeps a read-only index over research snapshots: artifacts
+query by kind, consensus, and dependency direction; lineage returns transitive
+dependency closures; the consensus matrix lists every verifier profile. Its
+axum router serves `GET /artifacts`, `GET /artifacts/{id}`,
+`GET /artifacts/{id}/badge` (SVG), and `badge.json`, rendering badges that
+list the exact toolchains and independent verifiers that signed off. High-volume
+verification requests and commercial dataset or module access meter through
+the same capability budgets that gate execution; `state::agentic::usage_report`
+aggregates receipted tasks per owner and tool into a deterministic settlement
+view.
+
 External dataset provenance (zkTLS, e.g. TLSNotary) was evaluated for Phase 3:
 attaching notarized TLS transcripts would bind externally sourced datasets to
 their origin, but current zkTLS stacks require a separate notary
