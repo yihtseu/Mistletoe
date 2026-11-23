@@ -9,10 +9,11 @@ use clap::{Parser, Subcommand};
 use federation::{GenesisBuilder, Identity, Namespace, RecordBuilder};
 use protocol::{
     TrustAction,
-    research::{ArtifactId, ArtifactKind},
+    research::{ArtifactId, ArtifactKind, VerificationReceipt, VerifierId, VerifyRequest},
 };
 use serde_json::json;
 use std::path::PathBuf;
+use verifier::{LeanEngine, Toolchain};
 
 #[derive(Parser)]
 #[command(about = "Permissioned agentic MCP node and local signing bridge")]
@@ -103,6 +104,26 @@ enum Command {
         dependency: Vec<String>,
         #[arg(long)]
         author_commitment: Option<String>,
+    },
+    Verify {
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long)]
+        request: PathBuf,
+        #[arg(long)]
+        verifier: String,
+        #[arg(long)]
+        lean: Option<PathBuf>,
+        #[arg(long)]
+        submit: bool,
+    },
+    Claim {
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long)]
+        artifact: String,
+        #[arg(long)]
+        nonce: String,
     },
 }
 fn append(
@@ -340,6 +361,62 @@ async fn run(cli: Cli) -> Result<()> {
                 }))
                 .await?;
             println!("{}", json!({"artifact": research, "result": result}));
+        }
+        Command::Verify {
+            config,
+            request,
+            verifier,
+            lean,
+            submit,
+        } => {
+            let config: BridgeConfig = config::read_json(&config)?;
+            let request: VerifyRequest = config::read_json(&request)?;
+            let toolchain = match lean {
+                Some(path) => Toolchain::detect_at(path)?,
+                None => Toolchain::detect()?,
+            };
+            let engine = LeanEngine::new(toolchain, VerifierId(verifier));
+            let outcome = engine.verify(&request)?;
+            outcome.validate()?;
+            let mut body = json!({"outcome": outcome});
+            if submit {
+                // The signed journal command binds this receipt to the local
+                // signing identity; the peer id records who executed the run.
+                let signer = Identity::load(&config.key_file)?.peer_id().to_string();
+                let receipt = VerificationReceipt {
+                    artifact_id: outcome.artifact_id.clone(),
+                    verifier_profile: outcome.verifier_profile.clone(),
+                    status: outcome.status,
+                    evidence_digest: outcome.evidence_digest.clone(),
+                    executor_signature: signer,
+                };
+                receipt.validate()?;
+                let result = Bridge::new(config)?
+                    .apply(DomainsAction::Research(
+                        state::research::Action::RecordReceipt {
+                            receipt: receipt.clone(),
+                        },
+                    ))
+                    .await?;
+                body["receipt"] = json!(receipt);
+                body["result"] = result;
+            }
+            println!("{body}");
+        }
+        Command::Claim {
+            config,
+            artifact,
+            nonce,
+        } => {
+            let result = Bridge::new(config::read_json(&config)?)?
+                .apply(DomainsAction::Research(
+                    state::research::Action::ClaimAuthorship {
+                        artifact: ArtifactId(artifact.clone()),
+                        nonce,
+                    },
+                ))
+                .await?;
+            println!("{}", json!({"artifact": artifact, "result": result}));
         }
     }
     Ok(())

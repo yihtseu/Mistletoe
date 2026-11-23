@@ -22,7 +22,13 @@ pub struct Toolchain {
 impl Toolchain {
     /// Detect the `lean` executable on `PATH` and parse `lean --version`.
     pub fn detect() -> Result<Toolchain> {
-        let lean = find_on_path("lean").unwrap_or_else(|| PathBuf::from("lean"));
+        Self::detect_at(find_on_path("lean").unwrap_or_else(|| PathBuf::from("lean")))
+    }
+
+    /// Detect a specific `lean` executable, pinning a second, heterogeneous
+    /// toolchain (for example another elan-installed version) as an
+    /// independent verifier environment.
+    pub fn detect_at(lean: PathBuf) -> Result<Toolchain> {
         let output = Command::new(&lean)
             .arg("--version")
             .output()

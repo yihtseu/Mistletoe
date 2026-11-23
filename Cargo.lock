@@ -49,6 +49,7 @@ dependencies = [
  "federation-mcp",
  "federation-protocol",
  "federation-state",
+ "federation-verifier",
  "multibase",
  "reqwest",
  "serde",

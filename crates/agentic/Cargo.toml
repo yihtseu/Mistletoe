@@ -15,6 +15,7 @@ identity = { workspace = true }
 state = { workspace = true }
 journal = { workspace = true }
 mcp = { workspace = true }
+verifier = { workspace = true }
 axum = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net", "io-util", "io-std", "signal", "sync", "time", "process"] }
 serde = { workspace = true, features = ["derive"] }
