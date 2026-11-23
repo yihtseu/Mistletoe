@@ -20,6 +20,9 @@ allowed = {
     "flows": {"state", "protocol"},
     "gateway": {"protocol"},
     "verifier": {"protocol"},
+    "sandbox": {"protocol"},
+    "crosscheck": {"protocol", "flows", "gateway"},
+    "indexer": {"protocol", "state"},
     "mcp": {"protocol", "identity", "node", "client"},
     "client": {"events", "protocol", "identity", "state", "authority", "node"},
 }

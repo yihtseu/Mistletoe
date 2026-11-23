@@ -17,6 +17,9 @@ members = [
     "tests",
     "crates/agentic",
     "crates/verifier",
+    "crates/sandbox",
+    "crates/crosscheck",
+    "crates/indexer",
 ]
 
 [workspace.package]
@@ -41,6 +44,9 @@ protocol = { version = "0.2.0", path = "crates/protocol" }
 state = { version = "0.2.0", path = "crates/state" }
 terminal = { version = "0.2.0", path = "crates/terminal" }
 verifier = { version = "0.2.0", path = "crates/verifier" }
+sandbox = { version = "0.2.0", path = "crates/sandbox" }
+crosscheck = { version = "0.2.0", path = "crates/crosscheck" }
+indexer = { version = "0.2.0", path = "crates/indexer" }
 anyhow = { version = "1" }
 axum = { version = "0.8" }
 clap = { version = "4" }

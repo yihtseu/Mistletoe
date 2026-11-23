@@ -748,6 +748,21 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a31eee39dddec8330830986fcd7625edb5a24ec90ea038215273bbc3adb08ac6"
 
 [[package]]
+name = "crosscheck"
+version = "0.2.0"
+dependencies = [
+ "axum",
+ "flows",
+ "gateway",
+ "protocol",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "thiserror 2.0.21",
+ "tokio",
+]
+
+[[package]]
 name = "crunchy"
 version = "0.2.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1778,6 +1793,19 @@ dependencies = [
  "tokio",
  "url",
  "xmltree",
+]
+
+[[package]]
+name = "indexer"
+version = "0.2.0"
+dependencies = [
+ "axum",
+ "protocol",
+ "serde",
+ "serde_json",
+ "state",
+ "thiserror 2.0.21",
+ "tokio",
 ]
 
 [[package]]
@@ -3522,6 +3550,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "93fc1dc3aaa9bfed95e02e6eadabb4baf7e3078b0bd1b4d7b6b0b68378900502"
 dependencies = [
  "winapi-util",
+]
+
+[[package]]
+name = "sandbox"
+version = "0.2.0"
+dependencies = [
+ "protocol",
+ "sha2 0.11.1",
+ "tempfile",
 ]
 
 [[package]]
