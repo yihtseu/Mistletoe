@@ -1,11 +1,14 @@
 #![deny(clippy::unwrap_used, clippy::expect_used)]
 
+pub mod artifact;
 pub mod bridge;
 pub mod config;
+pub mod domains;
 pub mod executor;
 pub mod server;
 pub mod wire;
 
+pub use domains::Domains;
 pub use protocol::{Error, Result};
 pub use state::agentic::Agentic;
 

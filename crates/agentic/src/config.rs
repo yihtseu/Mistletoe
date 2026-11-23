@@ -1,4 +1,4 @@
-use crate::{Agentic, Error, MAX_WIRE_BYTES, Result, SERVICE};
+use crate::{Domains, Error, MAX_WIRE_BYTES, Result, SERVICE};
 use federation::{Config, ConsensusConfig, Storage};
 use identity::{Identity, trust::TrustState};
 use journal::journal::TrustHistory;
@@ -54,7 +54,7 @@ impl Manifest {
         }
     }
     pub fn application_pin(&self) -> Result<String> {
-        let state = federation::Cluster::<Agentic>::genesis(
+        let state = federation::Cluster::<crate::Domains>::genesis(
             state::State::new(self.binding())?,
             &self.consensus().peers()?,
         )?;
@@ -104,7 +104,7 @@ pub fn default_identity_lease_ms() -> u64 {
     federation::DEFAULT_MAX_STALENESS.as_secs() * 1000
 }
 impl NodeConfig {
-    pub fn federation(&self, key: Identity) -> Result<Config<Agentic>> {
+    pub fn federation(&self, key: Identity) -> Result<Config<Domains>> {
         self.manifest.trust()?;
         if self.replay_member_capacity == 0
             || self.replay_member_capacity > identity::mcp_envelope::REPLAY_CAPACITY

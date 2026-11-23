@@ -1,13 +1,14 @@
 use crate::{
-    Agentic, Error, REQUEST_TTL_MS, Result, SERVICE,
+    Domains, Error, REQUEST_TTL_MS, Result, SERVICE,
     config::{self, BridgeConfig},
+    domains::DomainsAction,
     wire,
 };
 use identity::{Identity, mcp_envelope as envelope};
 use journal::journal::{
     Command, Request, Response, SignedCommand, TrustHistory, TrustedCommand, now_ms,
 };
-use protocol::{McpAudience, McpClaims, agentic::Action};
+use protocol::{McpAudience, McpClaims};
 use serde_json::{Value, json};
 use tokio::io::{AsyncWriteExt, BufReader};
 
@@ -104,9 +105,9 @@ impl Bridge {
             .cloned()
             .ok_or(Error::Denied)
     }
-    pub async fn snapshot(&self) -> Result<(Response<Agentic>, TrustHistory)> {
+    pub async fn snapshot(&self) -> Result<(Response<Domains>, TrustHistory)> {
         let value = self.call("application_snapshot", json!({})).await?;
-        let response: Response<Agentic> =
+        let response: Response<Domains> =
             serde_json::from_value(value["snapshot"].clone()).map_err(Error::protocol)?;
         response.verify(&self.config.manifest.application_pin()?)?;
         if response.error.is_some() {
@@ -138,7 +139,7 @@ impl Bridge {
         *checkpoint = Some(trust.checkpoint().clone());
         Ok((response, history))
     }
-    pub async fn apply(&self, action: Action) -> Result<Value> {
+    pub async fn apply(&self, action: impl Into<DomainsAction>) -> Result<Value> {
         let (response, history) = self.snapshot().await?;
         let trust = self.config.manifest.verify_history(&history)?;
         let proof = response.proof.ok_or(Error::Denied)?;
@@ -152,7 +153,7 @@ impl Bridge {
                 command: Command {
                     revision: state.revision,
                     expires_ms: now_ms()? + REQUEST_TTL_MS,
-                    action: state::governance::Action::<Agentic>::Domain(action),
+                    action: state::governance::Action::<Domains>::Domain(action.into()),
                 },
             },
             &self.config.manifest.genesis.namespace,
@@ -194,8 +195,11 @@ impl Bridge {
                             json!({"snapshot":snapshot,"history":history})
                         }
                         "agent_apply" => {
-                            self.apply(serde_json::from_value(arguments).map_err(Error::protocol)?)
-                                .await?
+                            self.apply(
+                                serde_json::from_value::<DomainsAction>(arguments)
+                                    .map_err(Error::protocol)?,
+                            )
+                            .await?
                         }
                         "agent_execute" => self.call("task_execute", arguments).await?,
                         "identity_append" | "identity_sync" | "identity_status"

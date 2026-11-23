@@ -1,12 +1,16 @@
 use agentic::{
-    Error, Result, SERVICE,
+    Error, Result, SERVICE, artifact,
     bridge::Bridge,
     config::{self, BridgeConfig, Manifest},
+    domains::DomainsAction,
     server::Runtime,
 };
 use clap::{Parser, Subcommand};
 use federation::{GenesisBuilder, Identity, Namespace, RecordBuilder};
-use protocol::TrustAction;
+use protocol::{
+    TrustAction,
+    research::{ArtifactId, ArtifactKind},
+};
 use serde_json::json;
 use std::path::PathBuf;
 
@@ -85,6 +89,20 @@ enum Command {
         input: PathBuf,
         #[arg(long)]
         output: PathBuf,
+    },
+    Artifact {
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long)]
+        bundle: PathBuf,
+        #[arg(long)]
+        id: String,
+        #[arg(long)]
+        kind: String,
+        #[arg(long)]
+        dependency: Vec<String>,
+        #[arg(long)]
+        author_commitment: Option<String>,
     },
 }
 fn append(
@@ -237,7 +255,7 @@ async fn run(cli: Cli) -> Result<()> {
         Command::Apply { config, action } => println!(
             "{}",
             Bridge::new(config::read_json(&config)?)?
-                .apply(config::read_json(&action)?)
+                .apply(config::read_json::<DomainsAction>(&action)?)
                 .await?
         ),
         Command::Call {
@@ -278,6 +296,50 @@ async fn run(cli: Cli) -> Result<()> {
                 &root.genesis.namespace,
             )?;
             config::atomic_json(&output, &record)?;
+        }
+        Command::Artifact {
+            config,
+            bundle,
+            id,
+            kind,
+            dependency,
+            author_commitment,
+        } => {
+            let config: BridgeConfig = config::read_json(&config)?;
+            let kind = match kind.as_str() {
+                "formal_spec" => ArtifactKind::FormalSpec,
+                "proof_module" => ArtifactKind::ProofModule,
+                "code_module" => ArtifactKind::CodeModule,
+                "dataset" => ArtifactKind::Dataset,
+                "experiment" => ArtifactKind::Experiment,
+                _ => {
+                    return Err(Error::protocol(
+                        "kind must be formal_spec, proof_module, code_module, dataset, or experiment",
+                    ));
+                }
+            };
+            let content_digest = artifact::bundle_digest(&bundle)?;
+            let author_commitment = match author_commitment {
+                Some(commitment) => commitment,
+                None => {
+                    let signer = Identity::load(&config.key_file)?.peer_id().to_string();
+                    artifact::author_commitment(&signer, &id, &content_digest)
+                }
+            };
+            let research = protocol::research::ResearchArtifact {
+                artifact_id: ArtifactId(id),
+                content_digest,
+                kind,
+                dependencies: dependency.into_iter().map(ArtifactId).collect(),
+                author_commitment,
+            };
+            research.validate()?;
+            let result = Bridge::new(config)?
+                .apply(DomainsAction::Research(state::research::Action::Register {
+                    artifact: research.clone(),
+                }))
+                .await?;
+            println!("{}", json!({"artifact": research, "result": result}));
         }
     }
     Ok(())
