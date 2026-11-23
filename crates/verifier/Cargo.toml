@@ -12,10 +12,8 @@ name = "verifier"
 
 [dependencies]
 protocol = { workspace = true }
-serde_json = { workspace = true }
 sha2 = { workspace = true }
 tempfile = { workspace = true }
-thiserror = { workspace = true }
 
 [lints.rust]
 unsafe_code = "forbid"
