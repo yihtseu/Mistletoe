@@ -107,6 +107,8 @@ mod tests {
                 },
                 receipts: Default::default(),
                 consensus: state::research::Consensus::Unverified,
+                resolution: None,
+                attribution: None,
             },
         );
         let encoded = serde_json::to_value(&state).map_err(Error::protocol)?;

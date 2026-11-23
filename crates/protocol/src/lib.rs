@@ -783,6 +783,115 @@ pub mod research {
         }
     }
 
+    /// Anonymous authorship attribution commitments.
+    ///
+    /// An author commits with `commitment(member, nonce, artifact_id,
+    /// content_digest)` where `nonce` is a high-entropy secret; the commitment
+    /// hides authorship even against enumeration of the member set. Selective
+    /// disclosure later reveals `(member, nonce)` so anyone can recompute and
+    /// match the commitment — a hash-preimage proof of knowledge (a
+    /// zero-knowledge proof in the random-oracle model). The digest-shaped
+    /// commitment leaves room for a future SNARK credential (for example an
+    /// SP1 proof over the same predicate) without changing state transitions.
+    pub mod attribution {
+        use sha2::{Digest, Sha256};
+
+        pub const COMMITMENT_DOMAIN: &[u8] = b"federated-core/research/attribution/v1";
+        pub const MIN_NONCE_BYTES: usize = 16;
+
+        fn frame(hasher: &mut Sha256, bytes: &[u8]) {
+            hasher.update((bytes.len() as u64).to_be_bytes());
+            hasher.update(bytes);
+        }
+
+        /// Digest-shaped authorship commitment binding `(member, nonce)` to an
+        /// artifact without revealing either.
+        pub fn commitment(
+            member: &str,
+            nonce: &str,
+            artifact_id: &str,
+            content_digest: &str,
+        ) -> String {
+            let mut hasher = Sha256::new();
+            hasher.update(COMMITMENT_DOMAIN);
+            frame(&mut hasher, member.as_bytes());
+            frame(&mut hasher, nonce.as_bytes());
+            frame(&mut hasher, artifact_id.as_bytes());
+            frame(&mut hasher, content_digest.as_bytes());
+            super::merkle::hex(hasher.finalize())
+        }
+
+        /// Whether `(member, nonce)` opens `expected` for the given artifact.
+        pub fn opens(
+            expected: &str,
+            member: &str,
+            nonce: &str,
+            artifact_id: &str,
+            content_digest: &str,
+        ) -> bool {
+            commitment(member, nonce, artifact_id, content_digest) == expected
+        }
+
+        /// A nonce must be long enough to keep the commitment hiding.
+        pub fn validate_nonce(nonce: &str) -> crate::Result<()> {
+            if nonce.len() < MIN_NONCE_BYTES || nonce.chars().any(char::is_control) {
+                return Err(crate::Error::Denied);
+            }
+            Ok(())
+        }
+
+        #[cfg(test)]
+        mod tests {
+            use super::*;
+
+            #[test]
+            fn commitment_hides_and_opens_with_nonce() {
+                let expected = commitment(
+                    "member-a",
+                    "0123456789abcdef",
+                    "artifact-a",
+                    "ab".repeat(32).as_str(),
+                );
+                assert_eq!(expected.len(), 64);
+                assert!(opens(
+                    &expected,
+                    "member-a",
+                    "0123456789abcdef",
+                    "artifact-a",
+                    &"ab".repeat(32)
+                ));
+                assert!(!opens(
+                    &expected,
+                    "member-b",
+                    "0123456789abcdef",
+                    "artifact-a",
+                    &"ab".repeat(32)
+                ));
+                assert!(!opens(
+                    &expected,
+                    "member-a",
+                    "fedcba9876543210",
+                    "artifact-a",
+                    &"ab".repeat(32)
+                ));
+                assert!(!opens(
+                    &expected,
+                    "member-a",
+                    "0123456789abcdef",
+                    "artifact-b",
+                    &"ab".repeat(32)
+                ));
+            }
+
+            #[test]
+            fn short_and_control_nonces_are_rejected() {
+                assert!(validate_nonce("0123456789abcdef").is_ok());
+                assert!(validate_nonce("short").is_err());
+                assert!(validate_nonce("0123456789abcde\0").is_err());
+            }
+        }
+    }
+
     #[cfg(test)]
     mod tests {
         use super::*;

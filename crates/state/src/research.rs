@@ -25,6 +25,17 @@ pub struct ArtifactRecord {
     /// present, the record is sealed: further receipts are rejected and a new
     /// artifact version must be registered for re-verification.
     pub resolution: Option<Adjudication>,
+    /// On-demand identity disclosure: present once the author opens the
+    /// artifact's authorship commitment through [`Action::ClaimAuthorship`].
+    pub attribution: Option<Attribution>,
+}
+
+/// Recorded authorship disclosure binding an artifact to its claiming member.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Attribution {
+    pub author: String,
+    pub revision: u64,
 }
 
 pub const MAX_ADJUDICATION_NOTE_BYTES: usize = 1024;
@@ -69,6 +80,14 @@ pub enum Action {
         artifact: ArtifactId,
         status: VerificationStatus,
         note: String,
+    },
+    /// Selective disclosure of authorship: the acting member opens the
+    /// artifact's `author_commitment` by revealing their secret nonce (see
+    /// `protocol::research::attribution`). Registration stays anonymous until
+    /// the author chooses to claim.
+    ClaimAuthorship {
+        artifact: ArtifactId,
+        nonce: String,
     },
 }
 
@@ -145,6 +164,7 @@ impl Domain for Research {
                         receipts: BTreeMap::new(),
                         consensus: Consensus::Unverified,
                         resolution: None,
+                        attribution: None,
                     },
                 );
             }
@@ -212,6 +232,33 @@ impl Domain for Research {
                     note,
                     revision: ctx.revision,
                 });
+            }
+            Action::ClaimAuthorship { artifact, nonce } => {
+                ctx.member()?;
+                artifact.validate()?;
+                attribution::validate_nonce(&nonce)?;
+                let record = state.artifacts.get(&artifact).ok_or(Error::NotFound)?;
+                if record.attribution.is_some() {
+                    return Err(Error::Conflict);
+                }
+                if !attribution::opens(
+                    &record.artifact.author_commitment,
+                    ctx.actor,
+                    &nonce,
+                    &record.artifact.artifact_id.0,
+                    &record.artifact.content_digest,
+                ) {
+                    return Err(Error::Denied);
+                }
+                let attribution = Attribution {
+                    author: ctx.actor.to_string(),
+                    revision: ctx.revision,
+                };
+                state
+                    .artifacts
+                    .get_mut(&artifact)
+                    .ok_or(Error::NotFound)?
+                    .attribution = Some(attribution);
             }
         }
         Ok(())
@@ -431,6 +478,7 @@ mod tests {
                     receipts: BTreeMap::new(),
                     consensus: Consensus::Unverified,
                     resolution: None,
+                    attribution: None,
                 },
             );
         }
@@ -785,6 +833,92 @@ mod tests {
                     status: VerificationStatus::Verified,
                     note: "second thoughts".into(),
                 }
+            ),
+            Err(Error::Conflict)
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn authorship_stays_anonymous_until_claimed_with_the_nonce() -> Result<()> {
+        let (admins, members) = fixture();
+        let mut state = ResearchState::default();
+        let mut revision = 0;
+        let nonce = "0123456789abcdef";
+        let id = ArtifactId("artifact-a".into());
+        let mut artifact = artifact("artifact-a", Vec::new());
+        artifact.author_commitment =
+            attribution::commitment("author", nonce, "artifact-a", &artifact.content_digest);
+        apply(
+            &mut state,
+            &members,
+            &admins,
+            "author",
+            &mut revision,
+            Action::Register {
+                artifact: artifact.clone(),
+            },
+        )?;
+        assert_eq!(state.artifacts[&id].attribution, None);
+
+        let claim = |_actor: &str, secret: &str| Action::ClaimAuthorship {
+            artifact: id.clone(),
+            nonce: secret.into(),
+        };
+        assert!(matches!(
+            apply(
+                &mut state,
+                &members,
+                &admins,
+                "verifier-a",
+                &mut revision,
+                claim("verifier-a", nonce)
+            ),
+            Err(Error::Denied)
+        ));
+        assert!(matches!(
+            apply(
+                &mut state,
+                &members,
+                &admins,
+                "author",
+                &mut revision,
+                claim("author", "fedcba9876543210")
+            ),
+            Err(Error::Denied)
+        ));
+        assert!(matches!(
+            apply(
+                &mut state,
+                &members,
+                &admins,
+                "author",
+                &mut revision,
+                claim("author", "short")
+            ),
+            Err(Error::Denied)
+        ));
+        apply(
+            &mut state,
+            &members,
+            &admins,
+            "author",
+            &mut revision,
+            claim("author", nonce),
+        )?;
+        let attribution = state.artifacts[&id]
+            .attribution
+            .clone()
+            .ok_or(Error::Denied)?;
+        assert_eq!(attribution.author, "author");
+        assert!(matches!(
+            apply(
+                &mut state,
+                &members,
+                &admins,
+                "author",
+                &mut revision,
+                claim("author", nonce)
             ),
             Err(Error::Conflict)
         ));
