@@ -1,60 +1,28 @@
 //! Deterministic Merkle digests over local research bundles.
 //!
-//! Digest encoding, versioned and domain-separated so the encodings can never
-//! collide:
-//!
-//! ```text
-//! frame(x)             = u64be(len(x)) || x
-//! leaf(path, content)  = sha256(LEAF_DOMAIN || frame(path) || frame(content))
-//! node(left, right)    = sha256(NODE_DOMAIN || left || right)
-//! ```
-//!
-//! Only relative paths and file contents feed the digest: no filesystem
-//! metadata, modification times, permissions, or names outside the bundle
-//! root. Relative paths use `/` separators and are sorted as raw bytes before
-//! hashing. Each level pairs adjacent nodes left-to-right and duplicates the
-//! last node when a level has an odd count, so a single-file bundle's root is
-//! that file's leaf hash.
+//! The digest encoding lives in `protocol::research::merkle` and is shared
+//! with upstream verifier services; this module adds filesystem collection
+//! with symlink, file-count, and size guards. Only relative paths and file
+//! contents feed the digest: no filesystem metadata, modification times,
+//! permissions, or names outside the bundle root.
 use crate::{Error, Result};
+use protocol::research::merkle;
 use sha2::{Digest, Sha256};
 use std::{
     fs,
     path::{Path, PathBuf},
 };
 
-const LEAF_DOMAIN: &[u8] = b"federated-core/research/merkle/leaf/v1";
-const NODE_DOMAIN: &[u8] = b"federated-core/research/merkle/node/v1";
 const COMMITMENT_DOMAIN: &[u8] = b"federated-core/research/author-commitment/v1";
 const MAX_BUNDLE_FILES: usize = 65_536;
 const MAX_BUNDLE_BYTES: u64 = 1 << 30;
 
 fn frame(hasher: &mut Sha256, bytes: &[u8]) {
-    hasher.update((bytes.len() as u64).to_be_bytes());
-    hasher.update(bytes);
+    merkle::frame(hasher, bytes);
 }
 
 fn hex(digest: impl AsRef<[u8]>) -> String {
-    digest
-        .as_ref()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
-}
-
-fn leaf(path: &str, content: &[u8]) -> [u8; 32] {
-    let mut hasher = Sha256::new();
-    hasher.update(LEAF_DOMAIN);
-    frame(&mut hasher, path.as_bytes());
-    frame(&mut hasher, content);
-    hasher.finalize().into()
-}
-
-fn node(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
-    let mut hasher = Sha256::new();
-    hasher.update(NODE_DOMAIN);
-    hasher.update(left);
-    hasher.update(right);
-    hasher.finalize().into()
+    merkle::hex(digest)
 }
 
 fn collect(dir: &Path, prefix: &str, files: &mut Vec<(String, PathBuf)>) -> Result<u64> {
@@ -111,26 +79,16 @@ pub fn bundle_digest(bundle: &Path) -> Result<String> {
         return Err(Error::protocol("bundle contains no files"));
     }
     files.sort();
-    let mut level: Vec<[u8; 32]> = Vec::with_capacity(files.len());
+    let mut contents = Vec::with_capacity(files.len());
     for (relative, absolute) in &files {
-        let content = fs::read(absolute)?;
-        level.push(leaf(relative, &content));
+        contents.push((relative.clone(), fs::read(absolute)?));
     }
-    while level.len() > 1 {
-        let mut next = Vec::with_capacity(level.len().div_ceil(2));
-        for pair in level.chunks(2) {
-            next.push(match pair {
-                [left, right] => node(left, right),
-                [single] => node(single, single),
-                _ => return Err(Error::Denied),
-            });
-        }
-        level = next;
-    }
-    let Some(root) = level.pop() else {
-        return Err(Error::Denied);
-    };
-    Ok(hex(root))
+    merkle::root(
+        contents
+            .iter()
+            .map(|(path, content)| (path.as_str(), content.as_slice())),
+    )
+    .ok_or(Error::Denied)
 }
 
 /// Digest-shaped commitment binding an artifact to the local signing identity
@@ -166,21 +124,11 @@ mod tests {
     }
 
     fn expected_leaf(path: &str, content: &[u8]) -> [u8; 32] {
-        let mut hasher = Sha256::new();
-        hasher.update(LEAF_DOMAIN);
-        hasher.update((path.len() as u64).to_be_bytes());
-        hasher.update(path.as_bytes());
-        hasher.update((content.len() as u64).to_be_bytes());
-        hasher.update(content);
-        hasher.finalize().into()
+        merkle::leaf(path, content)
     }
 
     fn expected_node(left: [u8; 32], right: [u8; 32]) -> [u8; 32] {
-        let mut hasher = Sha256::new();
-        hasher.update(NODE_DOMAIN);
-        hasher.update(left);
-        hasher.update(right);
-        hasher.finalize().into()
+        merkle::node(&left, &right)
     }
 
     #[test]

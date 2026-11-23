@@ -363,6 +363,137 @@ pub mod research {
     use serde::{Deserialize, Serialize};
     use std::collections::BTreeSet;
 
+    /// Deterministic Merkle digests over research bundles, shared by the local
+    /// artifact CLI and upstream verifier services.
+    ///
+    /// Encoding, versioned and domain-separated so encodings never collide:
+    ///
+    /// ```text
+    /// frame(x)             = u64be(len(x)) || x
+    /// leaf(path, content)  = sha256(LEAF_DOMAIN || frame(path) || frame(content))
+    /// node(left, right)    = sha256(NODE_DOMAIN || left || right)
+    /// ```
+    ///
+    /// Only relative paths and file contents feed the digest. Paths use `/`
+    /// separators and are sorted as raw bytes before hashing. Each level pairs
+    /// adjacent nodes left-to-right and duplicates the last node on odd counts,
+    /// so a single-file bundle's root is that file's leaf hash.
+    pub mod merkle {
+        use sha2::{Digest, Sha256};
+
+        pub const LEAF_DOMAIN: &[u8] = b"federated-core/research/merkle/leaf/v1";
+        pub const NODE_DOMAIN: &[u8] = b"federated-core/research/merkle/node/v1";
+
+        pub fn frame(hasher: &mut Sha256, bytes: &[u8]) {
+            hasher.update((bytes.len() as u64).to_be_bytes());
+            hasher.update(bytes);
+        }
+
+        pub fn hex(digest: impl AsRef<[u8]>) -> String {
+            digest
+                .as_ref()
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect()
+        }
+
+        pub fn leaf(path: &str, content: &[u8]) -> [u8; 32] {
+            let mut hasher = Sha256::new();
+            hasher.update(LEAF_DOMAIN);
+            frame(&mut hasher, path.as_bytes());
+            frame(&mut hasher, content);
+            hasher.finalize().into()
+        }
+
+        pub fn node(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
+            let mut hasher = Sha256::new();
+            hasher.update(NODE_DOMAIN);
+            hasher.update(left);
+            hasher.update(right);
+            hasher.finalize().into()
+        }
+
+        /// Merkle root over an in-memory file set of `(path, content)` pairs,
+        /// as lowercase hex. Empty sets have no root.
+        pub fn root<'a>(files: impl IntoIterator<Item = (&'a str, &'a [u8])>) -> Option<String> {
+            let mut level: Vec<[u8; 32]> = files
+                .into_iter()
+                .map(|(path, content)| leaf(path, content))
+                .collect();
+            if level.is_empty() {
+                return None;
+            }
+            while level.len() > 1 {
+                let mut next = Vec::with_capacity(level.len().div_ceil(2));
+                for pair in level.chunks(2) {
+                    next.push(match pair {
+                        [left, right] => node(left, right),
+                        [single] => node(single, single),
+                        _ => unreachable!("chunks(2) yields one or two items"),
+                    });
+                }
+                level = next;
+            }
+            level.pop().map(hex)
+        }
+
+        /// Merkle root restricted to the files under a `/`-separated prefix,
+        /// used to bind specifications independently of the full bundle.
+        pub fn prefixed_root<'a>(
+            prefix: &str,
+            files: impl IntoIterator<Item = (&'a str, &'a [u8])>,
+        ) -> Option<String> {
+            let prefix = format!("{prefix}/");
+            root(
+                files
+                    .into_iter()
+                    .filter(|(path, _)| path.starts_with(prefix.as_str())),
+            )
+        }
+
+        #[cfg(test)]
+        mod tests {
+            use super::*;
+
+            #[test]
+            fn single_file_root_is_the_leaf_hash() {
+                let files: Vec<(&str, &[u8])> = vec![("paper/lemma_1.txt", b"statement")];
+                assert_eq!(
+                    root(files.clone()),
+                    Some(hex(leaf("paper/lemma_1.txt", b"statement")))
+                );
+            }
+
+            #[test]
+            fn odd_levels_duplicate_the_last_node() {
+                let a = leaf("a.txt", b"a");
+                let b = leaf("b.txt", b"b");
+                let c = leaf("c.txt", b"c");
+                let cc = node(&c, &c);
+                let ab = node(&a, &b);
+                let files: Vec<(&str, &[u8])> =
+                    vec![("a.txt", b"a"), ("b.txt", b"b"), ("c.txt", b"c")];
+                assert_eq!(root(files), Some(hex(node(&ab, &cc))));
+            }
+
+            #[test]
+            fn prefixed_root_filters_by_prefix() {
+                let files: Vec<(&str, &[u8])> = vec![("spec/a.lean", b"a"), ("src/b.lean", b"b")];
+                assert_eq!(
+                    prefixed_root("spec", files.clone()),
+                    Some(hex(leaf("spec/a.lean", b"a")))
+                );
+                assert_eq!(prefixed_root("missing", files), None);
+            }
+
+            #[test]
+            fn empty_set_has_no_root() {
+                let files: Vec<(&str, &[u8])> = Vec::new();
+                assert_eq!(root(files), None);
+            }
+        }
+    }
+
     pub const MAX_ARTIFACT_DEPENDENCIES: usize = 1024;
     pub const MAX_VERIFICATION_SOURCE_FILES: usize = 4096;
     pub const MAX_VERIFICATION_SOURCE_BYTES: usize = 16 * 1024 * 1024;
