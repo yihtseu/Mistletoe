@@ -1,5 +1,5 @@
 use crate::{
-    Agentic, Error, MAX_REQUEST_BYTES, Result, SERVICE,
+    Domains, Error, MAX_REQUEST_BYTES, Result, SERVICE,
     config::{self, NodeConfig},
 };
 use axum::{
@@ -33,7 +33,7 @@ struct MemberReplay {
 }
 pub struct Runtime {
     pub config: NodeConfig,
-    pub federation: Federation<Agentic>,
+    pub federation: Federation<Domains>,
     pub(crate) key: Identity,
     pub(crate) http: reqwest::Client,
     pub(crate) execution: Mutex<()>,
@@ -284,14 +284,19 @@ impl Runtime {
                 }
                 let Input { task } = serde_json::from_value(arguments).map_err(Error::protocol)?;
                 let state = self.current_state(actor).await?;
-                let pending = state.domain.tasks.get(&task).ok_or(Error::NotFound)?;
+                let pending = state
+                    .domain
+                    .agentic
+                    .tasks
+                    .get(&task)
+                    .ok_or(Error::NotFound)?;
                 let trust = self.federation.trust_view().state()?;
                 if pending.actor != actor.to_string()
                     && trust.member_for_device(&actor.to_string()) != Some(pending.owner.as_str())
                 {
                     return Err(Error::Denied);
                 }
-                self.admit_execution(pending, &state.domain)?;
+                self.admit_execution(pending, &state.domain.agentic)?;
                 let permit = self
                     .permits
                     .clone()

@@ -1,5 +1,5 @@
 use agentic::{
-    Agentic, Error, Result, SERVICE,
+    Domains, Error, Result, SERVICE,
     bridge::Bridge,
     config::{self, BridgeConfig, Manifest, NodeConfig, Upstream},
     server::Runtime,
@@ -93,7 +93,7 @@ fn bridge(manifest: &Manifest, key_file: &Path, host: &Host, peer: &Identity) ->
         node_peer: peer.peer_id().to_string(),
     })
 }
-async fn snapshot(client: &Bridge) -> Result<state::State<Agentic>> {
+async fn snapshot(client: &Bridge) -> Result<state::State<Domains>> {
     let mut last_error = String::new();
     tokio::time::timeout(Duration::from_secs(20), async {
         loop {
@@ -117,8 +117,13 @@ async fn settled(client: &Bridge, id: &TaskId) -> Result<TaskState> {
     tokio::time::timeout(Duration::from_secs(20), async {
         loop {
             let state = snapshot(client).await?;
-            last_state = state.domain.tasks.get(id).map(|task| task.state.clone());
-            if let Some(task) = state.domain.tasks.get(id)
+            last_state = state
+                .domain
+                .agentic
+                .tasks
+                .get(id)
+                .map(|task| task.state.clone());
+            if let Some(task) = state.domain.agentic.tasks.get(id)
                 && matches!(
                     task.state,
                     TaskState::Succeeded { .. } | TaskState::Uncertain { .. }
@@ -396,7 +401,7 @@ async fn three_voters_local_agent_and_external_mcp_preserve_authorization_and_re
             .contains("not a permitted executor")
     );
     assert!(matches!(
-        snapshot(&owner).await?.domain.tasks[&first].state,
+        snapshot(&owner).await?.domain.agentic.tasks[&first].state,
         TaskState::Queued
     ));
     let executor = bridge(&manifest, &key_paths[1], &hosts[1], &keys[1])?;
@@ -478,14 +483,14 @@ async fn three_voters_local_agent_and_external_mcp_preserve_authorization_and_re
     hosts.insert(1, Host::start(recovered_config).await?);
     let running = snapshot(&owner).await?;
     assert!(matches!(
-        running.domain.tasks[&saved_task].state,
+        running.domain.agentic.tasks[&saved_task].state,
         TaskState::Running { .. }
     ));
     assert_eq!(calls.load(Ordering::SeqCst), 3);
     executor
         .apply(Action::Uncertain {
             task: saved_task.clone(),
-            attempt: running.domain.tasks[&saved_task].attempt,
+            attempt: running.domain.agentic.tasks[&saved_task].attempt,
             reason: "receipt publication interrupted".into(),
         })
         .await?;
@@ -503,7 +508,7 @@ async fn three_voters_local_agent_and_external_mcp_preserve_authorization_and_re
         })
         .await?;
     assert!(matches!(
-        snapshot(&owner).await?.domain.tasks[&saved_task].state,
+        snapshot(&owner).await?.domain.agentic.tasks[&saved_task].state,
         TaskState::Succeeded { .. }
     ));
     assert_eq!(calls.load(Ordering::SeqCst), 3);
@@ -527,7 +532,7 @@ async fn three_voters_local_agent_and_external_mcp_preserve_authorization_and_re
     };
     assert!(error.to_string().contains("cannot cover"));
     assert!(matches!(
-        snapshot(&owner).await?.domain.tasks[&short_id].state,
+        snapshot(&owner).await?.domain.agentic.tasks[&short_id].state,
         TaskState::Queued
     ));
     assert_eq!(calls.load(Ordering::SeqCst), 3);
@@ -540,10 +545,13 @@ async fn three_voters_local_agent_and_external_mcp_preserve_authorization_and_re
     assert!(agent_client.apply(submit("revoked", false)).await.is_err());
     let persisted = snapshot(&owner).await?;
     assert!(matches!(
-        persisted.domain.tasks[&uncertain].state,
+        persisted.domain.agentic.tasks[&uncertain].state,
         TaskState::Cancelled
     ));
-    assert_eq!(persisted.domain.capabilities[&capability].used_calls, 3);
+    assert_eq!(
+        persisted.domain.agentic.capabilities[&capability].used_calls,
+        3
+    );
     // Run the shipped stdio signing bridge as a separate process.
     let bridge_path = directory.path().join("bridge.json");
     config::atomic_json(&bridge_path, &owner.config)?;
@@ -687,6 +695,60 @@ async fn three_voters_local_agent_and_external_mcp_preserve_authorization_and_re
         .call("identity_confirm", status["checkpoint"].clone())
         .await?;
     host_admin.rpc("ping", json!({})).await?;
+    // Research artifacts register through the same locally signed apply flow.
+    let bundle = directory.path().join("bundle");
+    std::fs::create_dir_all(bundle.join("proof"))?;
+    for (name, content) in [
+        ("proof/lemma_1.txt", &b"statement"[..]),
+        ("proof/lemma_2.txt", &b"proof"[..]),
+    ] {
+        use std::{io::Write as _, os::unix::fs::OpenOptionsExt};
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(bundle.join(name))?
+            .write_all(content)?;
+    }
+    let content_digest = agentic::artifact::bundle_digest(&bundle)?;
+    let author_commitment = agentic::artifact::author_commitment(
+        &agent.peer_id().to_string(),
+        "artifact-lemma",
+        &content_digest,
+    );
+    let research = protocol::research::ResearchArtifact {
+        artifact_id: protocol::research::ArtifactId("artifact-lemma".into()),
+        content_digest,
+        kind: protocol::research::ArtifactKind::ProofModule,
+        dependencies: Vec::new(),
+        author_commitment,
+    };
+    owner
+        .apply(agentic::domains::DomainsAction::Research(
+            state::research::Action::Register {
+                artifact: research.clone(),
+            },
+        ))
+        .await?;
+    let registered = snapshot(&owner).await?;
+    let record = registered
+        .domain
+        .research
+        .artifacts
+        .get(&protocol::research::ArtifactId("artifact-lemma".into()))
+        .ok_or(Error::Denied)?;
+    assert_eq!(record.artifact, research);
+    assert_eq!(record.consensus, state::research::Consensus::Unverified);
+    assert!(
+        owner
+            .apply(agentic::domains::DomainsAction::Research(
+                state::research::Action::Register {
+                    artifact: research.clone(),
+                },
+            ))
+            .await
+            .is_err()
+    );
     drop(owner);
     drop(agent_client);
     for host in hosts {

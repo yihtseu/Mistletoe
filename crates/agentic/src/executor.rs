@@ -35,7 +35,7 @@ impl Runtime {
     pub(crate) async fn current_state(
         &self,
         actor: identity::PeerId,
-    ) -> Result<state::State<crate::Agentic>> {
+    ) -> Result<state::State<crate::Domains>> {
         for attempt in 0..COMMIT_ATTEMPTS {
             match self.federation.authority().state(actor).await {
                 Err(Error::Io(_) | Error::Timeout | Error::Network(_))
@@ -52,10 +52,10 @@ impl Runtime {
         let state = self.current_state(self.key.peer_id()).await?;
         let own = self.key.peer_id().to_string();
         Ok(match action {
-            Action::Claim { task, .. } => state.domain.tasks.get(task).is_some_and(|task| matches!(&task.state, TaskState::Leased { lease } if lease.executor == own)),
-            Action::Start { task, attempt } => state.domain.tasks.get(task).is_some_and(|task| matches!(&task.state, TaskState::Running { lease } if lease.executor == own && lease.attempt == *attempt)),
-            Action::Complete { task, attempt, receipt } => state.domain.tasks.get(task).is_some_and(|task| task.attempt == *attempt && match &task.state { TaskState::Succeeded { receipt: saved } | TaskState::Failed { receipt: saved } => saved == receipt, _ => false }),
-            Action::Uncertain { task, attempt, reason } => state.domain.tasks.get(task).is_some_and(|task| matches!(&task.state, TaskState::Uncertain { lease, reason: saved } if lease.executor == own && lease.attempt == *attempt && saved == reason)),
+            Action::Claim { task, .. } => state.domain.agentic.tasks.get(task).is_some_and(|task| matches!(&task.state, TaskState::Leased { lease } if lease.executor == own)),
+            Action::Start { task, attempt } => state.domain.agentic.tasks.get(task).is_some_and(|task| matches!(&task.state, TaskState::Running { lease } if lease.executor == own && lease.attempt == *attempt)),
+            Action::Complete { task, attempt, receipt } => state.domain.agentic.tasks.get(task).is_some_and(|task| task.attempt == *attempt && match &task.state { TaskState::Succeeded { receipt: saved } | TaskState::Failed { receipt: saved } => saved == receipt, _ => false }),
+            Action::Uncertain { task, attempt, reason } => state.domain.agentic.tasks.get(task).is_some_and(|task| matches!(&task.state, TaskState::Uncertain { lease, reason: saved } if lease.executor == own && lease.attempt == *attempt && saved == reason)),
             _ => false,
         })
     }
@@ -64,7 +64,7 @@ impl Runtime {
             match self
                 .federation
                 .authority()
-                .apply(&self.key, Governance::Domain(action.clone()))
+                .apply(&self.key, Governance::Domain(action.clone().into()))
                 .await
             {
                 Err(Error::Conflict) if attempt + 1 < COMMIT_ATTEMPTS => {}
@@ -178,7 +178,7 @@ impl Runtime {
     }
     pub(crate) async fn execution_outcome(&self, id: &TaskId) -> Result<Value> {
         let state = self.current_state(self.key.peer_id()).await?;
-        let task = state.domain.tasks.get(id).ok_or(Error::NotFound)?;
+        let task = state.domain.agentic.tasks.get(id).ok_or(Error::NotFound)?;
         let receipt = if matches!(
             task.state,
             TaskState::Uncertain { .. } | TaskState::Running { .. }
@@ -193,8 +193,8 @@ impl Runtime {
         let _guard = self.execution.lock().await;
         self.commit(Action::Tick).await?;
         let mut state = self.current_state(self.key.peer_id()).await?;
-        let task = state.domain.tasks.get(&id).ok_or(Error::NotFound)?;
-        self.preflight(task, &state.domain)?;
+        let task = state.domain.agentic.tasks.get(&id).ok_or(Error::NotFound)?;
+        self.preflight(task, &state.domain.agentic)?;
         if matches!(task.state, TaskState::Running { .. }) {
             if let Some(receipt) = self.saved(task)?.and_then(|saved| saved.receipt) {
                 return self
@@ -216,7 +216,7 @@ impl Runtime {
         if !matches!(task.state, TaskState::Queued | TaskState::Leased { .. }) {
             return Ok(());
         }
-        let prepared = self.prepare(task, &state.domain)?;
+        let prepared = self.prepare(task, &state.domain.agentic)?;
         let attempt = if matches!(task.state, TaskState::Queued) {
             task.attempt.checked_add(1).ok_or(Error::Capacity)?
         } else {
@@ -240,7 +240,7 @@ impl Runtime {
             .await?;
         }
         state = self.current_state(self.key.peer_id()).await?;
-        let task = state.domain.tasks.get(&id).ok_or(Error::NotFound)?;
+        let task = state.domain.agentic.tasks.get(&id).ok_or(Error::NotFound)?;
         let lease = match &task.state {
             TaskState::Leased { lease }
                 if lease.executor == self.key.peer_id().to_string() && lease.attempt == attempt =>
