@@ -24,6 +24,7 @@ Every package inherits the root workspace version, Rust edition, license, and re
 | `gateway` | `llm_gateway` |
 | `terminal` | `terminal_runtime` |
 | `federation` | `federation` |
+| `federation-verifier` | `verifier` |
 | `agentic` | `agentic` library and `agentic` executable |
 
 Existing Rust library import names remain in use throughout the workspace. The executable shares the same release and uses the root GPL-3.0-only license.
@@ -536,6 +537,67 @@ credentials in node configuration, and use task fields only for data intended fo
 the ledger. The core bounds tools, grants, tasks, and individual JSON payloads;
 this implementation retains task history and has no archival operation.
 
+
+## Research verification
+
+The research layer registers artifacts in a dependency DAG, aggregates
+verification receipts from independent verifiers, and flags conflicts as
+`uncertain` for explicit governance resolution. Schema lives in
+`protocol::research`; deterministic transitions live in `state::research`.
+
+Register a bundle with deterministic Merkle digests and a local signature:
+
+```sh
+agentic artifact --config BRIDGE.json --bundle DIR --id ARTIFACT_ID \
+    --kind proof_module [--dependency ID]... [--author-commitment HEX]
+```
+
+The digest covers sorted relative paths and file contents only; the encoding
+is versioned and domain-separated in `protocol::research::merkle`. Without
+`--author-commitment`, the CLI derives a commitment from the local signing
+identity. Verify an artifact through the reference Lean verifier and submit
+the receipt in one step:
+
+```sh
+agentic verify --config BRIDGE.json --request VERIFY.json \
+    --verifier VERIFIER_ID [--lean PATH] [--submit]
+```
+
+`VERIFY.json` is a `protocol::research::VerifyRequest`: the artifact digest, a
+specification digest (the Merkle root over the bundle's `spec/` prefix), the
+sources, and a soundness policy. The engine rejects unproven stubs (`sorry`,
+`admit`, `stop`), undeclared `axiom` declarations, and specification drift;
+timeouts and memory overruns produce `uncertain` rather than a retry. Pin a
+second toolchain with `--lean` (for example another elan-installed version) so
+two verifiers report from heterogeneous environments; contradictory receipts
+from distinct verifier members turn the consensus `uncertain`. An admin then
+adjudicates through `state::research::Action::Resolve` with a signed note,
+sealing the record.
+
+Authorship stays anonymous behind the commitment until the author claims it:
+
+```sh
+agentic claim --config BRIDGE.json --artifact ARTIFACT_ID --nonce NONCE
+```
+
+The commitment scheme in `protocol::research::attribution` hides the author
+even against member-set enumeration and opens only with the author's nonce,
+leaving room for a future SNARK credential over the same predicate.
+
+Confirm the pure logic layers still compile for a zkVM guest target (requires
+the SP1 succinct toolchain via `sp1up`):
+
+```sh
+scripts/check-zkvm.sh
+```
+
+External dataset provenance (zkTLS, e.g. TLSNotary) was evaluated for Phase 3:
+attaching notarized TLS transcripts would bind externally sourced datasets to
+their origin, but current zkTLS stacks require a separate notary
+infrastructure and Rust bindings that would become the largest dependency in
+the workspace. The `environment_digest` and `evidence_digest` fields already
+commit to provenance out-of-band, so adoption is deferred until a notary
+service exists; the schema needs no change to carry such proofs later.
 
 ## MCP gateway configuration
 
