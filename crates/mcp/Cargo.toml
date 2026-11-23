@@ -1,5 +1,5 @@
 [package]
-name = "federation-mcp"
+name = "mcp"
 version.workspace = true
 edition.workspace = true
 description = "Reusable signed-envelope MCP authentication and relay forwarding."

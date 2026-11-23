@@ -1,7 +1,7 @@
 use authority::journal::{Command, Journal, SignedCommand, TrustedCommand};
-use federated_core_tests::support;
 use identity::Identity;
 use state::{EmptyDomain, governance::Action};
+use tests::support;
 #[test]
 fn journal_locks_replays_and_rejects_tampering_and_unauthorized_anchors() {
     let admin = Identity::generate();

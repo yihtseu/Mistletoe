@@ -1,5 +1,5 @@
 [package]
-name = "federation-identity"
+name = "identity"
 version.workspace = true
 edition.workspace = true
 description = "Device identities and signed trust history without network transport."

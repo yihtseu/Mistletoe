@@ -12,19 +12,19 @@ Every package inherits the root workspace version, Rust edition, license, and re
 
 | Package | Target |
 | --- | --- |
-| `federation-protocol` | `protocol` |
-| `federation-identity` | `identity` |
-| `federation-state` | `state` |
-| `federation-journal` | `journal` |
-| `federation-node` | `node` |
-| `federation-authority` | `authority` |
-| `federation-client` | `client` |
-| `federation-events` | `events` |
-| `federation-flows` | `flows` |
+| `protocol` | `protocol` |
+| `identity` | `identity` |
+| `state` | `state` |
+| `journal` | `journal` |
+| `node` | `node` |
+| `authority` | `authority` |
+| `client` | `client` |
+| `events` | `events` |
+| `flows` | `flows` |
 | `gateway` | `llm_gateway` |
 | `terminal` | `terminal_runtime` |
 | `federation` | `federation` |
-| `federation-verifier` | `verifier` |
+| `verifier` | `verifier` |
 | `agentic` | `agentic` library and `agentic` executable |
 
 Existing Rust library import names remain in use throughout the workspace. The executable shares the same release and uses the root GPL-3.0-only license.
@@ -355,7 +355,7 @@ the shared libp2p transport from `federation-node`. The MCP protocol surface is
 HTTP: the node serves signed tool requests over a loopback listener and calls
 operator-configured MCP upstreams as a client. MCP message framing lives in
 `protocol`, signed-envelope verification and response parsing live in
-`federation-mcp`, and the executable keeps only the HTTP and stdio transport
+`mcp`, and the executable keeps only the HTTP and stdio transport
 glue.
 
 ## Node service
@@ -601,7 +601,7 @@ service exists; the schema needs no change to carry such proofs later.
 
 ## MCP gateway configuration
 
-`federation-mcp` exposes two layers without an HTTP framework dependency.
+`mcp` exposes two layers without an HTTP framework dependency.
 The default feature set is empty. Its verification layer depends on `protocol`,
 `identity`, `serde_json`, and `thiserror`; its only platform dependencies are
 `protocol` and `identity`. It does not pull in `node`, `client`, `authority`,

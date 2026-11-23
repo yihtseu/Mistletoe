@@ -1,5 +1,5 @@
 [package]
-name = "federation-events"
+name = "events"
 version.workspace = true
 edition.workspace = true
 description = "Deterministic office activities, files, reports, and AI budgets."

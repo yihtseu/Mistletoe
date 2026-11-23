@@ -1,0 +1,23 @@
+[package]
+name = "indexer"
+version.workspace = true
+edition.workspace = true
+description = "Read-only research artifact index and public verification badges."
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "indexer"
+
+[dependencies]
+protocol = { workspace = true }
+state = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+axum = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net"] }
+
+[lints.rust]
+unsafe_code = "forbid"

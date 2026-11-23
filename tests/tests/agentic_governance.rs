@@ -1,7 +1,6 @@
 //! Cross-library acceptance for the agentic chain: signed identity facts, replicated
 //! governance, and MCP envelope authentication as assembled by the agentic node.
 use authority::journal::Journal;
-use federated_core_tests::support;
 use federation::{Config, Federation, Storage};
 use identity::{Identity, mcp_envelope as envelope};
 use multibase::Base;
@@ -12,6 +11,7 @@ use protocol::{
 use serde_json::json;
 use state::{agentic::Agentic, governance::Action as Governance};
 use std::collections::{BTreeMap, BTreeSet};
+use tests::support;
 
 const NOW: u64 = 1_700_000_000_000;
 

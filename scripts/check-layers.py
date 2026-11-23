@@ -25,9 +25,8 @@ allowed = {
 }
 metadata = json.loads(subprocess.check_output(
     ["cargo", "metadata", "--no-deps", "--format-version", "1", "--locked"], cwd=root))
-unprefixed = {"federation", "gateway", "terminal"}
-package_layers = {name if name in unprefixed else f"federation-{name}": name for name in allowed}
-assert {package["name"] for package in metadata["packages"]} == set(package_layers) | {"federated-core-tests", "agentic"}, "unexpected workspace package"
+package_layers = {name: name for name in allowed}
+assert {package["name"] for package in metadata["packages"]} == set(package_layers) | {"federation", "gateway", "terminal", "tests", "agentic"}, "unexpected workspace package"
 for package in metadata["packages"]:
     name = package["name"]
     layer = package_layers.get(name)
@@ -65,7 +64,7 @@ for package in metadata["packages"]:
     if layer in {"events", "client"}:
         assert set(manifest.get("features", {})) <= ({"documents", "rooms"} if layer == "client" else {"documents"}), (name, "unsupported feature")
     if layer == "events":
-        assert next(dependency for dependency in package["dependencies"] if dependency.get("rename") == "node")["optional"], "document transport must stay optional"
+        assert next(dependency for dependency in package["dependencies"] if (dependency.get("rename") or dependency["name"]) == "node")["optional"], "document transport must stay optional"
     if layer in {"protocol", "identity", "state"}:
         forbidden = {"tokio", "libp2p", "libp2p-stream", "reqwest", "openraft"}
         assert not forbidden.intersection(normal), (name, "transport in pure layer")
@@ -76,9 +75,9 @@ print("agentic executable and library targets verified")
 
 # Resolve this package alone so workspace feature unification cannot hide a leak.
 mcp_tree = subprocess.check_output(
-    ["cargo", "tree", "--locked", "-p", "federation-mcp", "--no-default-features",
+    ["cargo", "tree", "--locked", "-p", "mcp", "--no-default-features",
      "--edges", "normal", "--prefix", "none", "--format", "{p}"], cwd=root, text=True)
 mcp_local = {line.split()[0] for line in mcp_tree.splitlines()
-             if line.startswith("federation-")}
-assert mcp_local == {"federation-mcp", "federation-protocol", "federation-identity"}, ("MCP verification dependency closure", mcp_local)
+             if line.split()[0] in package_layers}
+assert mcp_local == {"mcp", "protocol", "identity"}, ("MCP verification dependency closure", mcp_local)
 print("MCP verification dependency closure verified")

@@ -1,5 +1,5 @@
 [package]
-name = "federation-client"
+name = "client"
 version.workspace = true
 edition.workspace = true
 description = "Native clients for governance, AI requests, and federated operations."

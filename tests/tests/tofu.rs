@@ -1,4 +1,3 @@
-use federated_core_tests::support;
 use identity::{Identity, trust::TrustState};
 use journal::{journal::Journal, trust::TrustLog};
 use node::{Node, NodeConfig};
@@ -7,6 +6,7 @@ use protocol::{
 };
 use state::{EmptyDomain, State};
 use std::{sync::Arc, time::Duration};
+use tests::support;
 use tokio::sync::Mutex;
 
 #[tokio::test]

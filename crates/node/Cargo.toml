@@ -1,5 +1,5 @@
 [package]
-name = "federation-node"
+name = "node"
 version.workspace = true
 edition.workspace = true
 description = "Authenticated federation service transport, discovery, and admission."

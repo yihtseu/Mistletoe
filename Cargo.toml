@@ -27,20 +27,20 @@ repository = "https://github.com/JLUCraft/federated-core"
 rust-version = "1.89.0"
 
 [workspace.dependencies]
-authority = { package = "federation-authority", version = "0.2.0", path = "crates/authority" }
-client = { package = "federation-client", version = "0.2.0", path = "crates/client" }
-events = { package = "federation-events", version = "0.2.0", path = "crates/events", default-features = false }
+authority = { version = "0.2.0", path = "crates/authority" }
+client = { version = "0.2.0", path = "crates/client" }
+events = { version = "0.2.0", path = "crates/events", default-features = false }
 federation = { package = "federation", version = "0.2.0", path = "crates/federation" }
-flows = { package = "federation-flows", version = "0.2.0", path = "crates/flows" }
-identity = { package = "federation-identity", version = "0.2.0", path = "crates/identity" }
-journal = { package = "federation-journal", version = "0.2.0", path = "crates/journal" }
+flows = { version = "0.2.0", path = "crates/flows" }
+identity = { version = "0.2.0", path = "crates/identity" }
+journal = { version = "0.2.0", path = "crates/journal" }
 gateway = { version = "0.2.0", path = "crates/gateway" }
-mcp = { package = "federation-mcp", version = "0.2.0", path = "crates/mcp" }
-node = { package = "federation-node", version = "0.2.0", path = "crates/node" }
-protocol = { package = "federation-protocol", version = "0.2.0", path = "crates/protocol" }
-state = { package = "federation-state", version = "0.2.0", path = "crates/state" }
+mcp = { version = "0.2.0", path = "crates/mcp" }
+node = { version = "0.2.0", path = "crates/node" }
+protocol = { version = "0.2.0", path = "crates/protocol" }
+state = { version = "0.2.0", path = "crates/state" }
 terminal = { version = "0.2.0", path = "crates/terminal" }
-verifier = { package = "federation-verifier", version = "0.2.0", path = "crates/verifier" }
+verifier = { version = "0.2.0", path = "crates/verifier" }
 anyhow = { version = "1" }
 axum = { version = "0.8" }
 clap = { version = "4" }

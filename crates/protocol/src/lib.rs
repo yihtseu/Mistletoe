@@ -176,7 +176,7 @@ pub fn mcp_tool_call(request: &serde_json::Value) -> Result<(&str, serde_json::V
     Ok((name, arguments))
 }
 
-/// Agentic execution contracts. State transitions live in federation-state.
+/// Agentic execution contracts. State transitions live in the state crate.
 pub mod agentic {
     use serde::{Deserialize, Serialize};
     use std::collections::{BTreeMap, BTreeSet};
@@ -358,7 +358,7 @@ pub mod agentic {
     }
 }
 
-/// Verifiable research artifact contracts. State transitions live in federation-state.
+/// Verifiable research artifact contracts. State transitions live in the state crate.
 pub mod research {
     use serde::{Deserialize, Serialize};
     use std::collections::BTreeSet;

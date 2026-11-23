@@ -1,4 +1,4 @@
-use federated_core_tests::support;
+use tests::support;
 
 use authority::{
     Error,

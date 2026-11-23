@@ -1,5 +1,5 @@
 [package]
-name = "federation-authority"
+name = "authority"
 version.workspace = true
 edition.workspace = true
 description = "Local and replicated federation authority service assembly."

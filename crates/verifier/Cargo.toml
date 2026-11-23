@@ -1,5 +1,5 @@
 [package]
-name = "federation-verifier"
+name = "verifier"
 version.workspace = true
 edition.workspace = true
 description = "Reference formal verifier engines serving the toolchain-agnostic research verification contract."

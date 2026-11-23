@@ -1,5 +1,5 @@
 [package]
-name = "federation-protocol"
+name = "protocol"
 version.workspace = true
 edition.workspace = true
 description = "Canonical federation protocol schema and transport-independent errors."

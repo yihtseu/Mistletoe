@@ -12,5 +12,5 @@ set -eu
 
 target="riscv32im-succinct-zkvm-elf"
 RUSTFLAGS='--cfg getrandom_backend="custom"' rustup run succinct \
-    cargo check --locked -p federation-protocol -p federation-state --target "$target"
+    cargo check --locked -p protocol -p state --target "$target"
 echo "protocol and state compile cleanly for $target"
