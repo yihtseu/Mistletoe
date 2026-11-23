@@ -456,6 +456,48 @@ impl Domain for Agentic {
     }
 }
 
+/// Metered usage per owner and tool, the settlement hook for enterprise
+/// access: high-volume verification requests and commercial dataset or module
+/// access are billed through the same capability budgets that gate execution.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(deny_unknown_fields)]
+pub struct UsageRecord {
+    pub owner: String,
+    pub tool: ToolId,
+    pub calls: u64,
+    pub units: u64,
+}
+
+/// Deterministic settlement view over receipted tasks: a task that reached
+/// `Succeeded` or `Failed` consumed its reserved call and units; cancelled,
+/// expired, or unresolved tasks consumed nothing. Records sort by
+/// `(owner, tool)` so settlement inputs are byte-stable across replicas.
+pub fn usage_report(state: &AgenticState) -> Vec<UsageRecord> {
+    let mut usage: BTreeMap<(String, ToolId), (u64, u64)> = BTreeMap::new();
+    for task in state.tasks.values() {
+        if !matches!(
+            task.state,
+            TaskState::Succeeded { .. } | TaskState::Failed { .. }
+        ) {
+            continue;
+        }
+        let entry = usage
+            .entry((task.owner.clone(), task.tool.clone()))
+            .or_default();
+        entry.0 += 1;
+        entry.1 += task.units;
+    }
+    usage
+        .into_iter()
+        .map(|((owner, tool), (calls, units))| UsageRecord {
+            owner,
+            tool,
+            calls,
+            units,
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -719,5 +761,82 @@ mod tests {
             0
         );
         Ok(())
+    }
+
+    fn billed(owner: &str, tool: &str, units: u64, state: TaskState) -> Task {
+        Task {
+            id: task_id(owner, &format!("{tool}-{units}")),
+            key: String::new(),
+            actor: owner.into(),
+            owner: owner.into(),
+            capability: CapabilityId("capability".into()),
+            tool: ToolId(tool.into()),
+            generation: 0,
+            arguments_json: "{}".into(),
+            ttl_ms: 0,
+            units,
+            expires_ms: 0,
+            attempt: 0,
+            state,
+        }
+    }
+
+    #[test]
+    fn usage_report_bills_only_receipted_tasks_in_stable_order() {
+        let receipt = Receipt {
+            output_json: "{}".into(),
+            is_error: false,
+        };
+        let failure = Receipt {
+            output_json: "{}".into(),
+            is_error: true,
+        };
+        let mut state = AgenticState::default();
+        for task in [
+            billed(
+                "enterprise-a",
+                "verify-module",
+                5,
+                TaskState::Succeeded {
+                    receipt: receipt.clone(),
+                },
+            ),
+            billed(
+                "enterprise-a",
+                "verify-module",
+                3,
+                TaskState::Failed {
+                    receipt: failure.clone(),
+                },
+            ),
+            billed(
+                "enterprise-b",
+                "dataset-access",
+                9,
+                TaskState::Succeeded { receipt },
+            ),
+            billed("enterprise-a", "verify-module", 7, TaskState::Cancelled),
+            billed("enterprise-a", "verify-module", 11, TaskState::Queued),
+        ] {
+            state.tasks.insert(task.id.clone(), task);
+        }
+        let report = usage_report(&state);
+        assert_eq!(
+            report,
+            vec![
+                UsageRecord {
+                    owner: "enterprise-a".into(),
+                    tool: ToolId("verify-module".into()),
+                    calls: 2,
+                    units: 8,
+                },
+                UsageRecord {
+                    owner: "enterprise-b".into(),
+                    tool: ToolId("dataset-access".into()),
+                    calls: 1,
+                    units: 9,
+                },
+            ]
+        );
     }
 }
