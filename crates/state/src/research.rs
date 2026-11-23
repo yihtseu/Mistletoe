@@ -21,6 +21,22 @@ pub struct ArtifactRecord {
     /// cannot file two reports for the same artifact.
     pub receipts: BTreeMap<VerifierId, VerificationReceipt>,
     pub consensus: Consensus,
+    /// Terminal governance adjudication of an `Uncertain` consensus. Once
+    /// present, the record is sealed: further receipts are rejected and a new
+    /// artifact version must be registered for re-verification.
+    pub resolution: Option<Adjudication>,
+}
+
+pub const MAX_ADJUDICATION_NOTE_BYTES: usize = 1024;
+
+/// Authorized adjudication note sealing an `Uncertain` consensus. The note is
+/// signed by the acting admin through the enclosing signed journal command.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Adjudication {
+    pub author: String,
+    pub note: String,
+    pub revision: u64,
 }
 
 /// Aggregated verification consensus for an artifact. The derivation is
@@ -40,8 +56,20 @@ pub enum Consensus {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Action {
-    Register { artifact: ResearchArtifact },
-    RecordReceipt { receipt: VerificationReceipt },
+    Register {
+        artifact: ResearchArtifact,
+    },
+    RecordReceipt {
+        receipt: VerificationReceipt,
+    },
+    /// Governance resolution of an `Uncertain` consensus. `status` is the
+    /// terminal adjudicated status (`Verified` or `Failed`); `note` is the
+    /// signed adjudication rationale recorded for audit.
+    Resolve {
+        artifact: ArtifactId,
+        status: VerificationStatus,
+        note: String,
+    },
 }
 
 /// Consensus derivation over an artifact's receipts; see [`Consensus`].
@@ -116,6 +144,7 @@ impl Domain for Research {
                         artifact,
                         receipts: BTreeMap::new(),
                         consensus: Consensus::Unverified,
+                        resolution: None,
                     },
                 );
             }
@@ -134,11 +163,55 @@ impl Domain for Research {
                     .get_mut(&receipt.artifact_id)
                     .ok_or(Error::NotFound)?;
                 let verifier = receipt.verifier_profile.verifier_id.clone();
+                if record.resolution.is_some() {
+                    return Err(Error::Conflict);
+                }
                 if record.receipts.contains_key(&verifier) {
                     return Err(Error::Conflict);
                 }
                 record.receipts.insert(verifier, receipt);
                 record.consensus = consensus(&record.receipts);
+            }
+            Action::Resolve {
+                artifact,
+                status,
+                note,
+            } => {
+                // Adjudication is a governance act: only an admin resolves an
+                // Uncertain consensus, and the signed command carrying this
+                // action is the note's signature.
+                ctx.member()?;
+                if !ctx.core.admins.contains(ctx.actor) {
+                    return Err(Error::Denied);
+                }
+                artifact.validate()?;
+                if status == VerificationStatus::Uncertain {
+                    return Err(Error::protocol(
+                        "resolution must reach a terminal verified or failed status",
+                    ));
+                }
+                if note.is_empty()
+                    || note.len() > MAX_ADJUDICATION_NOTE_BYTES
+                    || note.chars().any(char::is_control)
+                {
+                    return Err(Error::protocol(
+                        "adjudication note must be printable and bounded",
+                    ));
+                }
+                let record = state.artifacts.get_mut(&artifact).ok_or(Error::NotFound)?;
+                if record.consensus != Consensus::Uncertain || record.resolution.is_some() {
+                    return Err(Error::Conflict);
+                }
+                record.consensus = match status {
+                    VerificationStatus::Verified => Consensus::Verified,
+                    VerificationStatus::Failed => Consensus::Failed,
+                    VerificationStatus::Uncertain => return Err(Error::Denied),
+                };
+                record.resolution = Some(Adjudication {
+                    author: ctx.actor.to_string(),
+                    note,
+                    revision: ctx.revision,
+                });
             }
         }
         Ok(())
@@ -357,6 +430,7 @@ mod tests {
                     },
                     receipts: BTreeMap::new(),
                     consensus: Consensus::Unverified,
+                    resolution: None,
                 },
             );
         }
@@ -562,6 +636,202 @@ mod tests {
                 },
             )?;
             assert_eq!(state.artifacts[&artifact_id].consensus, expected);
+        }
+        Ok(())
+    }
+
+    fn uncertain_fixture(
+        state: &mut ResearchState,
+        members: &BTreeMap<String, Member>,
+        admins: &BTreeSet<String>,
+        revision: &mut u64,
+    ) -> Result<ArtifactId> {
+        let id = ArtifactId("artifact-a".into());
+        apply(
+            state,
+            members,
+            admins,
+            "author",
+            revision,
+            Action::Register {
+                artifact: artifact("artifact-a", Vec::new()),
+            },
+        )?;
+        for (verifier, status) in [
+            ("verifier-a", VerificationStatus::Verified),
+            ("verifier-b", VerificationStatus::Failed),
+        ] {
+            apply(
+                state,
+                members,
+                admins,
+                verifier,
+                revision,
+                Action::RecordReceipt {
+                    receipt: receipt(&id, verifier, status),
+                },
+            )?;
+        }
+        Ok(id)
+    }
+
+    #[test]
+    fn resolve_requires_admin_and_uncertain_consensus() -> Result<()> {
+        let (admins, members) = fixture();
+        let mut state = ResearchState::default();
+        let mut revision = 0;
+        let id = uncertain_fixture(&mut state, &members, &admins, &mut revision)?;
+        assert_eq!(state.artifacts[&id].consensus, Consensus::Uncertain);
+
+        let resolve = || Action::Resolve {
+            artifact: id.clone(),
+            status: VerificationStatus::Verified,
+            note: "reproduced the failure as a toolchain artifact".into(),
+        };
+        assert!(matches!(
+            apply(
+                &mut state,
+                &members,
+                &admins,
+                "author",
+                &mut revision,
+                resolve()
+            ),
+            Err(Error::Denied)
+        ));
+        assert!(matches!(
+            apply(
+                &mut state,
+                &members,
+                &admins,
+                "stranger",
+                &mut revision,
+                resolve()
+            ),
+            Err(Error::Denied)
+        ));
+        assert!(matches!(
+            apply(
+                &mut state,
+                &members,
+                &admins,
+                "admin",
+                &mut revision,
+                Action::Resolve {
+                    artifact: id.clone(),
+                    status: VerificationStatus::Uncertain,
+                    note: "still unsure".into(),
+                }
+            ),
+            Err(Error::Protocol(_))
+        ));
+        apply(
+            &mut state,
+            &members,
+            &admins,
+            "admin",
+            &mut revision,
+            resolve(),
+        )?;
+        let record = &state.artifacts[&id];
+        assert_eq!(record.consensus, Consensus::Verified);
+        let adjudication = record.resolution.as_ref().ok_or(Error::Denied)?;
+        assert_eq!(adjudication.author, "admin");
+        assert_eq!(adjudication.revision, revision - 1);
+        Ok(())
+    }
+
+    #[test]
+    fn resolution_seals_the_record_against_receipts_and_re_resolution() -> Result<()> {
+        let (admins, members) = fixture();
+        let mut state = ResearchState::default();
+        let mut revision = 0;
+        let id = uncertain_fixture(&mut state, &members, &admins, &mut revision)?;
+        apply(
+            &mut state,
+            &members,
+            &admins,
+            "admin",
+            &mut revision,
+            Action::Resolve {
+                artifact: id.clone(),
+                status: VerificationStatus::Failed,
+                note: "counterexample confirmed by the adjudication board".into(),
+            },
+        )?;
+        assert_eq!(state.artifacts[&id].consensus, Consensus::Failed);
+        assert!(matches!(
+            apply(
+                &mut state,
+                &members,
+                &admins,
+                "verifier-a",
+                &mut revision,
+                Action::RecordReceipt {
+                    receipt: receipt(&id, "verifier-a", VerificationStatus::Verified)
+                }
+            ),
+            Err(Error::Conflict)
+        ));
+        assert!(matches!(
+            apply(
+                &mut state,
+                &members,
+                &admins,
+                "admin",
+                &mut revision,
+                Action::Resolve {
+                    artifact: id.clone(),
+                    status: VerificationStatus::Verified,
+                    note: "second thoughts".into(),
+                }
+            ),
+            Err(Error::Conflict)
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn resolve_rejects_unknown_artifacts_and_malformed_notes() -> Result<()> {
+        let (admins, members) = fixture();
+        let mut state = ResearchState::default();
+        let mut revision = 0;
+        let id = uncertain_fixture(&mut state, &members, &admins, &mut revision)?;
+        assert!(matches!(
+            apply(
+                &mut state,
+                &members,
+                &admins,
+                "admin",
+                &mut revision,
+                Action::Resolve {
+                    artifact: ArtifactId("missing".into()),
+                    status: VerificationStatus::Verified,
+                    note: "no such artifact".into(),
+                }
+            ),
+            Err(Error::NotFound)
+        ));
+        for note in [
+            String::new(),
+            "x".repeat(MAX_ADJUDICATION_NOTE_BYTES + 1),
+            "bad\0note".into(),
+        ] {
+            assert!(matches!(
+                apply(
+                    &mut state,
+                    &members,
+                    &admins,
+                    "admin",
+                    &mut revision,
+                    Action::Resolve {
+                        artifact: id.clone(),
+                        status: VerificationStatus::Verified,
+                        note,
+                    }
+                ),
+                Err(Error::Protocol(_))
+            ));
         }
         Ok(())
     }

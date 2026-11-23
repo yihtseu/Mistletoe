@@ -19,6 +19,7 @@ allowed = {
     "events": {"state", "protocol", "node"},
     "flows": {"state", "protocol"},
     "gateway": {"protocol"},
+    "verifier": {"protocol"},
     "mcp": {"protocol", "identity", "node", "client"},
     "client": {"events", "protocol", "identity", "state", "authority", "node"},
 }
