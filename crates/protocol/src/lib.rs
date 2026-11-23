@@ -364,6 +364,9 @@ pub mod research {
     use std::collections::BTreeSet;
 
     pub const MAX_ARTIFACT_DEPENDENCIES: usize = 1024;
+    pub const MAX_VERIFICATION_SOURCE_FILES: usize = 4096;
+    pub const MAX_VERIFICATION_SOURCE_BYTES: usize = 16 * 1024 * 1024;
+    pub const MAX_AUDIT_VIOLATIONS: usize = 1024;
 
     #[derive(
         Clone, Debug, Serialize, Deserialize, schemars::JsonSchema, PartialEq, Eq, PartialOrd, Ord,
@@ -447,6 +450,87 @@ pub mod research {
         pub executor_signature: String,
     }
 
+    /// Toolchain-agnostic soundness policy carried with every verification
+    /// request so heterogeneous verifiers enforce identical guards.
+    #[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema, PartialEq, Eq)]
+    #[serde(deny_unknown_fields)]
+    pub struct SoundnessPolicy {
+        /// Reject artifacts containing unproven stubs (e.g. Lean `sorry`).
+        pub reject_unproven_stubs: bool,
+        /// Reject artifacts introducing axioms beyond the declared baseline.
+        pub reject_undeclared_axioms: bool,
+        /// Reject artifacts whose specification drifts from `specification_digest`.
+        pub reject_specification_drift: bool,
+        /// Wall-clock bound in milliseconds; exceeding it yields `Uncertain`.
+        pub timeout_ms: u64,
+        /// Peak memory bound in bytes; exceeding it yields `Uncertain`.
+        pub max_memory_bytes: u64,
+    }
+
+    /// Soundness rules a verifier can report violations against.
+    #[derive(
+        Clone,
+        Copy,
+        Debug,
+        Serialize,
+        Deserialize,
+        schemars::JsonSchema,
+        PartialEq,
+        Eq,
+        PartialOrd,
+        Ord,
+    )]
+    #[serde(rename_all = "snake_case")]
+    pub enum SoundnessRule {
+        UnprovenStub,
+        UndeclaredAxiom,
+        SpecificationDrift,
+        Timeout,
+        MemoryLimit,
+        ToolchainFailure,
+    }
+
+    #[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema, PartialEq, Eq)]
+    #[serde(deny_unknown_fields)]
+    pub struct SoundnessViolation {
+        pub rule: SoundnessRule,
+        pub detail: String,
+    }
+
+    /// Toolchain-agnostic verification request served by upstream verifier MCP
+    /// services. `sources` carries the artifact bundle as a deterministic
+    /// path-to-content map so the service needs no external fetches.
+    #[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema, PartialEq, Eq)]
+    #[serde(deny_unknown_fields)]
+    pub struct VerifyRequest {
+        pub artifact_id: ArtifactId,
+        pub content_digest: String,
+        pub specification_digest: String,
+        pub sources: std::collections::BTreeMap<String, String>,
+        pub policy: SoundnessPolicy,
+    }
+
+    /// Observed resource consumption of one verification run.
+    #[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema, PartialEq, Eq)]
+    #[serde(deny_unknown_fields)]
+    pub struct ResourceUsage {
+        pub elapsed_ms: u64,
+        pub peak_memory_bytes: u64,
+    }
+
+    /// Auditable outcome of one verification run; `evidence_digest` commits to
+    /// the verifier's full evidence log retained off-chain.
+    #[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema, PartialEq, Eq)]
+    #[serde(deny_unknown_fields)]
+    pub struct VerifyOutcome {
+        pub artifact_id: ArtifactId,
+        pub status: VerificationStatus,
+        pub verifier_profile: VerifierProfile,
+        pub resource: ResourceUsage,
+        pub violations: Vec<SoundnessViolation>,
+        pub evidence_digest: String,
+    }
+
     impl ArtifactId {
         pub fn validate(&self) -> super::Result<()> {
             super::validate_identifier(&self.0)
@@ -495,6 +579,76 @@ pub mod research {
             self.verifier_profile.validate()?;
             super::validate_digest(&self.evidence_digest)?;
             super::validate_identifier(&self.executor_signature)
+        }
+    }
+
+    impl SoundnessPolicy {
+        pub fn validate(&self) -> super::Result<()> {
+            if self.timeout_ms == 0 || self.max_memory_bytes == 0 {
+                return Err(super::Error::protocol(
+                    "soundness policy limits must be positive",
+                ));
+            }
+            Ok(())
+        }
+    }
+
+    impl VerifyRequest {
+        pub fn validate(&self) -> super::Result<()> {
+            self.artifact_id.validate()?;
+            super::validate_digest(&self.content_digest)?;
+            super::validate_digest(&self.specification_digest)?;
+            self.policy.validate()?;
+            if self.sources.len() > MAX_VERIFICATION_SOURCE_FILES {
+                return Err(super::Error::Capacity);
+            }
+            let mut bytes = 0usize;
+            for (path, content) in &self.sources {
+                super::validate_identifier(path)?;
+                if path.starts_with('/')
+                    || path
+                        .split('/')
+                        .any(|part| part.is_empty() || part == ".." || part == ".")
+                {
+                    return Err(super::Error::protocol(
+                        "verification source paths must be relative and normalized",
+                    ));
+                }
+                bytes = bytes
+                    .checked_add(content.len())
+                    .ok_or(super::Error::Capacity)?;
+            }
+            if bytes > MAX_VERIFICATION_SOURCE_BYTES {
+                return Err(super::Error::Capacity);
+            }
+            Ok(())
+        }
+    }
+
+    impl VerifyOutcome {
+        pub fn validate(&self) -> super::Result<()> {
+            self.artifact_id.validate()?;
+            self.verifier_profile.validate()?;
+            super::validate_digest(&self.evidence_digest)?;
+            if self.violations.len() > MAX_AUDIT_VIOLATIONS {
+                return Err(super::Error::Capacity);
+            }
+            for violation in &self.violations {
+                if violation.detail.len() > super::MAX_SERVICE_METADATA {
+                    return Err(super::Error::Capacity);
+                }
+            }
+            match self.status {
+                VerificationStatus::Verified => {
+                    if !self.violations.is_empty() {
+                        return Err(super::Error::protocol(
+                            "verified outcome cannot carry violations",
+                        ));
+                    }
+                }
+                VerificationStatus::Failed | VerificationStatus::Uncertain => {}
+            }
+            Ok(())
         }
     }
 
@@ -623,6 +777,141 @@ pub mod research {
             let mut verifier = verifier();
             edit(&mut verifier);
             verifier
+        }
+
+        fn policy() -> SoundnessPolicy {
+            SoundnessPolicy {
+                reject_unproven_stubs: true,
+                reject_undeclared_axioms: true,
+                reject_specification_drift: true,
+                timeout_ms: 60_000,
+                max_memory_bytes: 1 << 30,
+            }
+        }
+
+        fn request() -> VerifyRequest {
+            let mut sources = std::collections::BTreeMap::new();
+            sources.insert(
+                "Main.lean".to_string(),
+                "theorem t : True := trivial".to_string(),
+            );
+            sources.insert(
+                "spec/Main.lean".to_string(),
+                "def spec : Prop := True".to_string(),
+            );
+            VerifyRequest {
+                artifact_id: ArtifactId("artifact-a".into()),
+                content_digest: digest(),
+                specification_digest: digest(),
+                sources,
+                policy: policy(),
+            }
+        }
+
+        fn outcome() -> VerifyOutcome {
+            VerifyOutcome {
+                artifact_id: ArtifactId("artifact-a".into()),
+                status: VerificationStatus::Verified,
+                verifier_profile: verifier(),
+                resource: ResourceUsage {
+                    elapsed_ms: 100,
+                    peak_memory_bytes: 1 << 20,
+                },
+                violations: Vec::new(),
+                evidence_digest: digest(),
+            }
+        }
+
+        #[test]
+        fn verify_request_roundtrip_and_validation() {
+            let baseline = request();
+            baseline.validate().unwrap();
+            let value = serde_json::to_value(&baseline).unwrap();
+            assert_eq!(
+                serde_json::from_value::<VerifyRequest>(value.clone()).unwrap(),
+                baseline
+            );
+            let mut unknown = value;
+            unknown["policy"]["extra"] = true.into();
+            assert!(serde_json::from_value::<VerifyRequest>(unknown).is_err());
+
+            for invalid in [
+                request_with(|r| r.policy.timeout_ms = 0),
+                request_with(|r| r.policy.max_memory_bytes = 0),
+                request_with(|r| {
+                    r.sources.insert("/abs/path.lean".into(), String::new());
+                }),
+                request_with(|r| {
+                    r.sources.insert("a/../b.lean".into(), String::new());
+                }),
+                request_with(|r| {
+                    r.sources.insert("a//b.lean".into(), String::new());
+                }),
+                request_with(|r| {
+                    r.sources.insert("a/./b.lean".into(), String::new());
+                }),
+                request_with(|r| r.specification_digest = "nope".into()),
+            ] {
+                assert!(invalid.validate().is_err());
+            }
+            let mut bounded = request();
+            bounded.sources.clear();
+            for i in 0..MAX_VERIFICATION_SOURCE_FILES {
+                bounded.sources.insert(format!("f{i}.lean"), String::new());
+            }
+            bounded.validate().unwrap();
+            bounded
+                .sources
+                .insert("overflow.lean".into(), String::new());
+            assert!(bounded.validate().is_err());
+            let mut oversized = request();
+            oversized
+                .sources
+                .insert("big.lean".into(), "x".repeat(MAX_VERIFICATION_SOURCE_BYTES));
+            assert!(oversized.validate().is_err());
+        }
+
+        fn request_with(edit: impl FnOnce(&mut VerifyRequest)) -> VerifyRequest {
+            let mut request = request();
+            edit(&mut request);
+            request
+        }
+
+        #[test]
+        fn verify_outcome_roundtrip_and_status_consistency() {
+            let baseline = outcome();
+            baseline.validate().unwrap();
+            let value = serde_json::to_value(&baseline).unwrap();
+            assert_eq!(
+                serde_json::from_value::<VerifyOutcome>(value.clone()).unwrap(),
+                baseline
+            );
+            let mut unknown = value;
+            unknown["resource"]["extra"] = 0.into();
+            assert!(serde_json::from_value::<VerifyOutcome>(unknown).is_err());
+
+            let violation = SoundnessViolation {
+                rule: SoundnessRule::UnprovenStub,
+                detail: "sorry at Main.lean:1".into(),
+            };
+            assert_eq!(
+                serde_json::to_value(SoundnessRule::SpecificationDrift).unwrap(),
+                "specification_drift"
+            );
+            let mut failed = outcome();
+            failed.status = VerificationStatus::Failed;
+            failed.violations.push(violation.clone());
+            failed.validate().unwrap();
+            let mut inconsistent = outcome();
+            inconsistent.violations.push(violation);
+            assert!(inconsistent.validate().is_err());
+            let mut oversized = outcome();
+            oversized.status = VerificationStatus::Failed;
+            oversized.violations.push(SoundnessViolation {
+                rule: SoundnessRule::ToolchainFailure,
+                detail: "x".repeat(super::super::MAX_SERVICE_METADATA + 1),
+            });
+            assert!(oversized.validate().is_err());
         }
     }
 }
