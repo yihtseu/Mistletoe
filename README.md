@@ -25,6 +25,9 @@ Every package inherits the root workspace version, Rust edition, license, and re
 | `terminal` | `terminal_runtime` |
 | `federation` | `federation` |
 | `verifier` | `verifier` |
+| `sandbox` | `sandbox` |
+| `crosscheck` | `crosscheck` |
+| `indexer` | `indexer` |
 | `agentic` | `agentic` library and `agentic` executable |
 
 Existing Rust library import names remain in use throughout the workspace. The executable shares the same release and uses the root GPL-3.0-only license.
