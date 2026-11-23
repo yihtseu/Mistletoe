@@ -357,6 +357,275 @@ pub mod agentic {
         serde_json::to_value(schemars::schema_for!(Action)).map_err(super::Error::protocol)
     }
 }
+
+/// Verifiable research artifact contracts. State transitions live in federation-state.
+pub mod research {
+    use serde::{Deserialize, Serialize};
+    use std::collections::BTreeSet;
+
+    pub const MAX_ARTIFACT_DEPENDENCIES: usize = 1024;
+
+    #[derive(
+        Clone, Debug, Serialize, Deserialize, schemars::JsonSchema, PartialEq, Eq, PartialOrd, Ord,
+    )]
+    #[serde(transparent)]
+    pub struct ArtifactId(pub String);
+    #[derive(
+        Clone, Debug, Serialize, Deserialize, schemars::JsonSchema, PartialEq, Eq, PartialOrd, Ord,
+    )]
+    #[serde(transparent)]
+    pub struct VerifierId(pub String);
+
+    #[derive(
+        Clone,
+        Copy,
+        Debug,
+        Serialize,
+        Deserialize,
+        schemars::JsonSchema,
+        PartialEq,
+        Eq,
+        PartialOrd,
+        Ord,
+    )]
+    #[serde(rename_all = "snake_case")]
+    pub enum ArtifactKind {
+        FormalSpec,
+        ProofModule,
+        CodeModule,
+        Dataset,
+        Experiment,
+    }
+
+    #[derive(
+        Clone,
+        Copy,
+        Debug,
+        Serialize,
+        Deserialize,
+        schemars::JsonSchema,
+        PartialEq,
+        Eq,
+        PartialOrd,
+        Ord,
+    )]
+    #[serde(rename_all = "snake_case")]
+    pub enum VerificationStatus {
+        Verified,
+        Failed,
+        Uncertain,
+    }
+
+    #[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema, PartialEq, Eq)]
+    #[serde(deny_unknown_fields)]
+    pub struct ResearchArtifact {
+        pub artifact_id: ArtifactId,
+        pub content_digest: String,
+        pub kind: ArtifactKind,
+        pub dependencies: Vec<ArtifactId>,
+        /// Digest-shaped commitment binding the artifact to its author without
+        /// revealing the identity, claimable later through a zero-knowledge proof.
+        pub author_commitment: String,
+    }
+
+    #[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema, PartialEq, Eq)]
+    #[serde(deny_unknown_fields)]
+    pub struct VerifierProfile {
+        pub verifier_id: VerifierId,
+        pub toolchain_name: String,
+        pub toolchain_version: String,
+        pub environment_digest: String,
+    }
+
+    #[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema, PartialEq, Eq)]
+    #[serde(deny_unknown_fields)]
+    pub struct VerificationReceipt {
+        pub artifact_id: ArtifactId,
+        pub verifier_profile: VerifierProfile,
+        pub status: VerificationStatus,
+        pub evidence_digest: String,
+        pub executor_signature: String,
+    }
+
+    impl ArtifactId {
+        pub fn validate(&self) -> super::Result<()> {
+            super::validate_identifier(&self.0)
+        }
+    }
+    impl VerifierId {
+        pub fn validate(&self) -> super::Result<()> {
+            super::validate_identifier(&self.0)
+        }
+    }
+
+    impl ResearchArtifact {
+        pub fn validate(&self) -> super::Result<()> {
+            self.artifact_id.validate()?;
+            super::validate_digest(&self.content_digest)?;
+            super::validate_digest(&self.author_commitment)?;
+            if self.dependencies.len() > MAX_ARTIFACT_DEPENDENCIES {
+                return Err(super::Error::Capacity);
+            }
+            let mut dependencies = BTreeSet::new();
+            for dependency in &self.dependencies {
+                dependency.validate()?;
+                if !dependencies.insert(dependency) {
+                    return Err(super::Error::protocol("duplicate artifact dependency"));
+                }
+            }
+            if dependencies.contains(&self.artifact_id) {
+                return Err(super::Error::protocol("artifact depends on itself"));
+            }
+            Ok(())
+        }
+    }
+
+    impl VerifierProfile {
+        pub fn validate(&self) -> super::Result<()> {
+            self.verifier_id.validate()?;
+            super::validate_identifier(&self.toolchain_name)?;
+            super::validate_identifier(&self.toolchain_version)?;
+            super::validate_digest(&self.environment_digest)
+        }
+    }
+
+    impl VerificationReceipt {
+        pub fn validate(&self) -> super::Result<()> {
+            self.artifact_id.validate()?;
+            self.verifier_profile.validate()?;
+            super::validate_digest(&self.evidence_digest)?;
+            super::validate_identifier(&self.executor_signature)
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn digest() -> String {
+            super::super::digest(b"content")
+        }
+
+        fn artifact() -> ResearchArtifact {
+            ResearchArtifact {
+                artifact_id: ArtifactId("artifact-a".into()),
+                content_digest: digest(),
+                kind: ArtifactKind::ProofModule,
+                dependencies: Vec::new(),
+                author_commitment: digest(),
+            }
+        }
+
+        fn verifier() -> VerifierProfile {
+            VerifierProfile {
+                verifier_id: VerifierId("verifier-a".into()),
+                toolchain_name: "lean".into(),
+                toolchain_version: "4.9.0".into(),
+                environment_digest: digest(),
+            }
+        }
+
+        #[test]
+        fn artifact_roundtrip_and_unknown_fields() {
+            let artifact = artifact();
+            artifact.validate().unwrap();
+            let value = serde_json::to_value(&artifact).unwrap();
+            assert_eq!(
+                serde_json::from_value::<ResearchArtifact>(value.clone()).unwrap(),
+                artifact
+            );
+            let mut unknown = value;
+            unknown["extra"] = true.into();
+            assert!(serde_json::from_value::<ResearchArtifact>(unknown).is_err());
+            assert_eq!(
+                serde_json::to_value(ArtifactKind::FormalSpec).unwrap(),
+                "formal_spec"
+            );
+        }
+
+        #[test]
+        fn artifact_rejects_invalid_fields_and_dependency_structures() {
+            for invalid in [
+                artifact_with(|a| a.artifact_id = ArtifactId(String::new())),
+                artifact_with(|a| a.artifact_id = ArtifactId("a\0b".into())),
+                artifact_with(|a| a.content_digest = "not-hex".into()),
+                artifact_with(|a| a.content_digest = "A".repeat(64)),
+                artifact_with(|a| a.author_commitment = String::new()),
+                artifact_with(|a| {
+                    a.dependencies = vec![ArtifactId("artifact-a".into())];
+                }),
+                artifact_with(|a| {
+                    a.dependencies = vec![
+                        ArtifactId("artifact-b".into()),
+                        ArtifactId("artifact-b".into()),
+                    ];
+                }),
+                artifact_with(|a| {
+                    a.dependencies = vec![ArtifactId("bad\0id".into())];
+                }),
+            ] {
+                assert!(invalid.validate().is_err());
+            }
+            let mut bounded = artifact();
+            bounded.dependencies = (0..MAX_ARTIFACT_DEPENDENCIES as u64)
+                .map(|i| ArtifactId(format!("artifact-{i}")))
+                .collect();
+            bounded.validate().unwrap();
+            bounded.dependencies.push(ArtifactId("one-more".into()));
+            assert!(bounded.validate().is_err());
+        }
+
+        fn artifact_with(edit: impl FnOnce(&mut ResearchArtifact)) -> ResearchArtifact {
+            let mut artifact = artifact();
+            edit(&mut artifact);
+            artifact
+        }
+
+        #[test]
+        fn verifier_profile_and_receipt_roundtrip_and_validation() {
+            let verifier = verifier();
+            verifier.validate().unwrap();
+            let receipt = VerificationReceipt {
+                artifact_id: ArtifactId("artifact-a".into()),
+                verifier_profile: verifier.clone(),
+                status: VerificationStatus::Verified,
+                evidence_digest: digest(),
+                executor_signature: "signature".into(),
+            };
+            receipt.validate().unwrap();
+            let value = serde_json::to_value(&receipt).unwrap();
+            assert_eq!(
+                serde_json::from_value::<VerificationReceipt>(value.clone()).unwrap(),
+                receipt
+            );
+            assert_eq!(value["status"], "verified");
+            let mut unknown = value;
+            unknown["verifier_profile"]["extra"] = true.into();
+            assert!(serde_json::from_value::<VerificationReceipt>(unknown).is_err());
+            for (status, name) in [
+                (VerificationStatus::Verified, "verified"),
+                (VerificationStatus::Failed, "failed"),
+                (VerificationStatus::Uncertain, "uncertain"),
+            ] {
+                assert_eq!(serde_json::to_value(status).unwrap(), name);
+            }
+            for invalid in [
+                verifier_with(|v| v.verifier_id = VerifierId(String::new())),
+                verifier_with(|v| v.toolchain_name = "x".repeat(129)),
+                verifier_with(|v| v.toolchain_version = "\n".into()),
+                verifier_with(|v| v.environment_digest = "z".repeat(64)),
+            ] {
+                assert!(invalid.validate().is_err());
+            }
+        }
+
+        fn verifier_with(edit: impl FnOnce(&mut VerifierProfile)) -> VerifierProfile {
+            let mut verifier = verifier();
+            edit(&mut verifier);
+            verifier
+        }
+    }
+}
 const _: () = assert!(
     namespace::valid_organization(DEFAULT_ORGANIZATION),
     "FEDERATED_CORE_ORGANIZATION must contain 1-64 lowercase ASCII letters, digits, or hyphens"
