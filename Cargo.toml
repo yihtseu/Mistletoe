@@ -16,9 +16,6 @@ members = [
     "crates/terminal",
     "tests",
     "crates/agentic",
-    "crates/verifier",
-    "crates/sandbox",
-    "crates/crosscheck",
     "crates/indexer",
 ]
 
@@ -26,31 +23,26 @@ members = [
 version = "0.2.0"
 edition = "2024"
 license = "GPL-3.0-only"
-repository = "https://github.com/JLUCraft/federated-core"
+repository = "https://github.com/yihtseu/Mistletoe"
 rust-version = "1.89.0"
 
 [workspace.dependencies]
-authority = { version = "0.2.0", path = "crates/authority" }
-client = { version = "0.2.0", path = "crates/client" }
-events = { version = "0.2.0", path = "crates/events", default-features = false }
-federation = { package = "federation", version = "0.2.0", path = "crates/federation" }
-flows = { version = "0.2.0", path = "crates/flows" }
-identity = { version = "0.2.0", path = "crates/identity" }
-journal = { version = "0.2.0", path = "crates/journal" }
-gateway = { version = "0.2.0", path = "crates/gateway" }
-mcp = { version = "0.2.0", path = "crates/mcp" }
-node = { version = "0.2.0", path = "crates/node" }
-protocol = { version = "0.2.0", path = "crates/protocol" }
-state = { version = "0.2.0", path = "crates/state" }
-terminal = { version = "0.2.0", path = "crates/terminal" }
-verifier = { version = "0.2.0", path = "crates/verifier" }
-sandbox = { version = "0.2.0", path = "crates/sandbox" }
-crosscheck = { version = "0.2.0", path = "crates/crosscheck" }
-indexer = { version = "0.2.0", path = "crates/indexer" }
+authority = { package = "mistletoe-authority", version = "0.2.0", path = "crates/authority" }
+client = { package = "mistletoe-client", version = "0.2.0", path = "crates/client" }
+events = { package = "mistletoe-events", version = "0.2.0", path = "crates/events", default-features = false }
+federation = { package = "mistletoe-federation", version = "0.2.0", path = "crates/federation" }
+identity = { package = "mistletoe-identity", version = "0.2.0", path = "crates/identity" }
+journal = { package = "mistletoe-journal", version = "0.2.0", path = "crates/journal" }
+mcp = { package = "mistletoe-mcp", version = "0.2.0", path = "crates/mcp" }
+node = { package = "mistletoe-node", version = "0.2.0", path = "crates/node" }
+protocol = { package = "mistletoe-protocol", version = "0.2.0", path = "crates/protocol" }
+state = { package = "mistletoe-state", version = "0.2.0", path = "crates/state" }
 anyhow = { version = "1" }
 axum = { version = "0.8" }
 clap = { version = "4" }
+fips204 = { version = "0.5", default-features = false }
 futures = { version = "0.3" }
+ipnet = { version = "2", features = ["serde"] }
 libp2p = { version = "0.57" }
 libp2p-identity = { version = "0.3" }
 libp2p-stream = { version = "=0.5.0-alpha" }
@@ -59,6 +51,7 @@ multibase = { version = "0.9" }
 openraft = { version = "=0.9.25" }
 prost = { version = "0.14" }
 reqwest = { version = "0.13", default-features = false }
+rmcp = { version = "3.10", default-features = false }
 schemars = { version = "1" }
 serde = { version = "1" }
 serde_json = { version = "1" }
@@ -70,3 +63,6 @@ tokio-util = { version = "0.7" }
 tracing = { version = "0.1" }
 tracing-subscriber = { version = "0.3" }
 uuid = { version = "1" }
+
+[profile.dev.package.fips204]
+opt-level = 3

@@ -237,7 +237,6 @@ pub async fn serve_until<D: Domain>(
     protocol: &str,
     stop: impl std::future::Future<Output = ()>,
 ) -> Result<()> {
-    use futures::StreamExt;
     let protocol = node.namespace().resolve_protocol(protocol);
     let mut incoming = node.accept_protocol(&protocol)?;
     let mut tasks = tokio::task::JoinSet::new();

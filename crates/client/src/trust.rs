@@ -359,7 +359,7 @@ mod history_tests {
             founders: vec![TrustFounder {
                 member: "chair".into(),
                 club: "club".into(),
-                public_key: root.public_key().encode_protobuf(),
+                public_key: root.public_key().to_bytes(),
             }],
         };
         let pin = TrustState::genesis_digest(&genesis).unwrap();

@@ -20,7 +20,7 @@ impl GenesisBuilder {
         self.genesis.founders.push(TrustFounder {
             member: peer.to_string(),
             club: club.into(),
-            public_key: public_key.encode_protobuf(),
+            public_key: public_key.to_bytes(),
         });
         self
     }

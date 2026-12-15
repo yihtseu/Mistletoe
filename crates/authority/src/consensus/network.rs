@@ -124,25 +124,10 @@ impl Connection {
         &self,
         sender: u64,
         payload: Rpc,
+        option: RPCOption,
     ) -> std::result::Result<T, Box<RpcError<E>>> {
         let operation = async {
-            let peer: crate::PeerId = self.peer.peer.parse().map_err(super::err)?;
-            for address in &self.peer.addresses {
-                if self
-                    .network
-                    .node
-                    .dial(address.parse().map_err(super::err)?)
-                    .await
-                    .is_ok()
-                {
-                    break;
-                }
-            }
-            let mut stream = self
-                .network
-                .node
-                .open_protocol(peer, &self.network.node.namespace().raft_protocol())
-                .await?;
+            let mut stream = open_stream(&self.network.node, &self.peer, option.soft_ttl()).await?;
             send(
                 &mut stream,
                 &Envelope {
@@ -155,7 +140,7 @@ impl Connection {
             .await?;
             receive::<std::result::Result<T, RaftError<u64, E>>>(&mut stream, MAX_RPC).await
         };
-        match timeout(Duration::from_secs(10), operation).await {
+        match timeout(option.hard_ttl(), operation).await {
             Ok(Ok(value)) => {
                 value.map_err(|e| Box::new(RPCError::RemoteError(RemoteError::new(self.target, e))))
             }
@@ -168,27 +153,27 @@ impl RaftNetwork<TypeConfig> for Connection {
     async fn append_entries(
         &mut self,
         req: AppendEntriesRequest<TypeConfig>,
-        _option: RPCOption,
+        option: RPCOption,
     ) -> RpcResult<AppendEntriesResponse<u64>> {
-        self.rpc(req.vote.leader_id.node_id, Rpc::Append(req))
+        self.rpc(req.vote.leader_id.node_id, Rpc::Append(req), option)
             .await
             .map_err(|error| *error)
     }
     async fn vote(
         &mut self,
         req: VoteRequest<u64>,
-        _option: RPCOption,
+        option: RPCOption,
     ) -> RpcResult<VoteResponse<u64>> {
-        self.rpc(req.vote.leader_id.node_id, Rpc::Vote(req))
+        self.rpc(req.vote.leader_id.node_id, Rpc::Vote(req), option)
             .await
             .map_err(|error| *error)
     }
     async fn install_snapshot(
         &mut self,
         req: InstallSnapshotRequest<TypeConfig>,
-        _option: RPCOption,
+        option: RPCOption,
     ) -> RpcResult<InstallSnapshotResponse<u64>, InstallSnapshotError> {
-        self.rpc(req.vote.leader_id.node_id, Rpc::Snapshot(req))
+        self.rpc(req.vote.leader_id.node_id, Rpc::Snapshot(req), option)
             .await
             .map_err(|error| *error)
     }
@@ -262,22 +247,15 @@ pub async fn serve_until<D: Domain>(
     Ok(())
 }
 
-/// Dial the first reachable address of `peer`, then open the consensus protocol stream.
-async fn open_stream<D: Domain>(cluster: &Cluster<D>, peer: &Peer) -> Result<crate::Stream> {
+async fn open_stream(node: &Node, peer: &Peer, budget: Duration) -> Result<crate::Stream> {
     let remote = peer.peer.parse().map_err(super::err)?;
-    for address in &peer.addresses {
-        if cluster
-            .node
-            .dial(address.parse().map_err(super::err)?)
-            .await
-            .is_ok()
-        {
-            break;
-        }
-    }
-    cluster
-        .node
-        .open_protocol(remote, &cluster.node.namespace().raft_protocol())
+    let addresses = peer
+        .addresses
+        .iter()
+        .map(|address| address.parse().map_err(super::err))
+        .collect::<Result<Vec<_>>>()?;
+    node.dial_candidates(remote, addresses, budget).await?;
+    node.open_protocol(remote, &node.namespace().raft_protocol())
         .await
 }
 
@@ -287,7 +265,7 @@ pub(super) async fn forward_request<T: DeserializeOwned, D: Domain>(
     payload: Rpc,
 ) -> Result<T> {
     let operation = async {
-        let mut stream = open_stream(cluster, &peer).await?;
+        let mut stream = open_stream(&cluster.node, &peer, Duration::from_secs(10)).await?;
         send(
             &mut stream,
             &Envelope {
@@ -354,7 +332,12 @@ pub(super) async fn validate_clock<D: Domain>(cluster: &Cluster<D>, time_ms: u64
             .clone();
         pending.push(async move {
             let result = async {
-                let mut stream = open_stream(cluster, &peer).await?;
+                let mut stream = open_stream(
+                    &cluster.node,
+                    &peer,
+                    Duration::from_millis(MAX_CLOCK_SKEW_MS) / 2,
+                )
+                .await?;
                 send(
                     &mut stream,
                     &Envelope {
@@ -443,7 +426,7 @@ mod clock_network_tests {
                 founders: vec![crate::protocol::TrustFounder {
                     member: "chair".into(),
                     club: "club".into(),
-                    public_key: admin.public_key().encode_protobuf(),
+                    public_key: admin.public_key().to_bytes(),
                 }],
             };
             let pin = identity::trust::TrustState::genesis_digest(&roots)?;

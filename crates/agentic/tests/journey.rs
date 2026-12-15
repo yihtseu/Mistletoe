@@ -1,6 +1,6 @@
 use agentic::{
     Domains, Error, Result, SERVICE,
-    bridge::Bridge,
+    bridge::{Bridge, ClaimAuthorshipInput},
     config::{self, BridgeConfig, Manifest, NodeConfig, Upstream},
     server::Runtime,
 };
@@ -149,16 +149,24 @@ async fn upstream(
     {
         return StatusCode::UNAUTHORIZED.into_response();
     }
+    if headers
+        .get("Idempotency-Key")
+        .and_then(|value| value.to_str().ok())
+        != request["id"].as_str()
+        || request["id"] != request["params"]["_meta"]["operation_id"]
+    {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
     calls.fetch_add(1, Ordering::SeqCst);
     if request["params"]["arguments"]["interrupt"] == true {
         return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({}))).into_response();
     }
     if request["params"]["arguments"]["delay"] == true {
-        tokio::time::sleep(Duration::from_secs(22)).await;
+        tokio::time::sleep(Duration::from_secs(32)).await;
     }
     let result = protocol::mcp_success(
         request["id"].clone(),
-        json!({"content":[{"type":"text","text":"executed"}],"structuredContent":request["params"]["arguments"]}),
+        json!({"content":[{"type":"text","text":"executed"}],"structuredContent":request["params"]}),
     );
     (
         [("content-type", "text/event-stream")],
@@ -291,6 +299,7 @@ async fn three_voters_local_agent_and_external_mcp_preserve_authorization_and_re
                 data_dir: directory.path().join(format!("data-{index}")),
                 listen,
                 p2p_listen,
+                p2p: Default::default(),
                 upstreams: if index == 0 {
                     BTreeMap::new()
                 } else {
@@ -298,7 +307,13 @@ async fn three_voters_local_agent_and_external_mcp_preserve_authorization_and_re
                         "echo-service".into(),
                         Upstream {
                             url: url.clone(),
-                            tools: vec!["echo".into()],
+                            tools: BTreeMap::from([(
+                                "echo".into(),
+                                config::ToolExecution {
+                                    timeout_ms: 45_000,
+                                    lease_ms: 600_000,
+                                },
+                            )]),
                             bearer_file: Some(bearer_path.clone()),
                         },
                     )])
@@ -323,8 +338,13 @@ async fn three_voters_local_agent_and_external_mcp_preserve_authorization_and_re
     snapshot(&owner).await?;
     snapshot(&agent_client).await?;
     assert_eq!(
-        agent_client.rpc("server/discover", json!({})).await?["supportedVersions"],
-        json!([protocol::MCP_PROTOCOL_VERSION])
+        agent_client
+            .rpc(
+                "initialize",
+                protocol::mcp_initialize_params(env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION")),
+            )
+            .await?["protocolVersion"],
+        json!(protocol::MCP_PROTOCOL_VERSION)
     );
     let tool = ToolId("echo".into());
     owner
@@ -351,7 +371,7 @@ async fn three_voters_local_agent_and_external_mcp_preserve_authorization_and_re
         fixed_arguments: BTreeMap::from([("scope".into(), json!("owned"))]),
         max_calls: 4,
         max_units: 4,
-        ttl_ms: 120_000,
+        ttl_ms: 240_000,
     };
     assert!(
         agent_client
@@ -415,17 +435,28 @@ async fn three_voters_local_agent_and_external_mcp_preserve_authorization_and_re
     let restart_claimed = claimed.close().await?;
     tokio::time::sleep(Duration::from_millis(1_100)).await;
     hosts.insert(1, Host::start(restart_claimed).await?);
-    let (_, result) = tokio::try_join!(
-        agent_client.call("task_execute", json!({"task":first})),
+    let owner_at_executor = bridge(&manifest, &key_paths[0], &hosts[1], &keys[1])?;
+    let (outcome, result) = tokio::try_join!(
+        owner_at_executor.call("task_execute", json!({"task":first})),
         settled(&agent_client, &first)
     )?;
     let TaskState::Succeeded { receipt } = result else {
         return Err(Error::Denied);
     };
+    let output = serde_json::from_str::<Value>(&receipt.output_json).map_err(Error::protocol)?;
+    let params = &output["structuredContent"];
     assert_eq!(
-        serde_json::from_str::<Value>(&receipt.output_json).map_err(Error::protocol)?["structuredContent"]
-            ["value"],
-        json!(1.5)
+        params["arguments"],
+        json!({"scope":"owned","value":1.5,"interrupt":false})
+    );
+    assert_eq!(outcome["operation_id"], format!("{}-2", first.0));
+    assert_eq!(
+        params["_meta"],
+        json!({
+            "operation_id": outcome["operation_id"], "attempt": 2, "task_id": first,
+            "actor": agent.peer_id().to_string(), "owner": keys[0].peer_id().to_string(),
+            "caller": keys[0].peer_id().to_string()
+        })
     );
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     agent_client.apply(submit("uncertain", true)).await?;
@@ -445,9 +476,10 @@ async fn three_voters_local_agent_and_external_mcp_preserve_authorization_and_re
     let restarted = Host::start(restart).await?;
     hosts.insert(1, restarted);
     snapshot(&agent_client).await?;
-    agent_client
+    let reconciled = agent_client
         .call("task_execute", json!({"task":uncertain}))
         .await?;
+    assert_eq!(reconciled["operation_id"], format!("{}-1", uncertain.0));
     assert_eq!(calls.load(Ordering::SeqCst), 2);
     owner
         .apply(Action::Resolve {
@@ -555,7 +587,7 @@ async fn three_voters_local_agent_and_external_mcp_preserve_authorization_and_re
     // Run the shipped stdio signing bridge as a separate process.
     let bridge_path = directory.path().join("bridge.json");
     config::atomic_json(&bridge_path, &owner.config)?;
-    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_agentic"))
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_mistletoe"))
         .arg("bridge")
         .arg("--config")
         .arg(&bridge_path)
@@ -564,22 +596,26 @@ async fn three_voters_local_agent_and_external_mcp_preserve_authorization_and_re
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true)
         .spawn()?;
+    let init_id = json!(uuid::Uuid::new_v4().to_string());
+    let list_id = json!(uuid::Uuid::new_v4().to_string());
+    let call_id = json!(uuid::Uuid::new_v4().to_string());
     let mut input = child.stdin.take().ok_or(Error::Denied)?;
-    input
-        .write_all(
-            format!(
-                "{}\n",
-                protocol::mcp_request(
-                    json!(uuid::Uuid::new_v4().to_string()),
-                    env!("CARGO_PKG_NAME"),
-                    env!("CARGO_PKG_VERSION"),
-                    "tools/call",
-                    json!({"name":"agent_state","arguments":{}}),
-                )
-            )
-            .as_bytes(),
-        )
-        .await?;
+    let session = format!(
+        "{}\n{}\n{}\n{}\n",
+        protocol::mcp_request(
+            init_id.clone(),
+            "initialize",
+            protocol::mcp_initialize_params(env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION")),
+        ),
+        json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+        protocol::mcp_request(list_id.clone(), "tools/list", json!({})),
+        protocol::mcp_request(
+            call_id.clone(),
+            "tools/call",
+            json!({"name":"agent_state","arguments":{}}),
+        ),
+    );
+    input.write_all(session.as_bytes()).await?;
     drop(input);
     let output = child.wait_with_output().await?;
     assert!(
@@ -587,21 +623,56 @@ async fn three_voters_local_agent_and_external_mcp_preserve_authorization_and_re
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let stdio: Value = serde_json::from_slice(&output.stdout).map_err(Error::protocol)?;
-    assert!(stdio["result"]["structuredContent"]["snapshot"]["state"].is_object());
-    let outsider = Identity::generate();
-    let ping = protocol::mcp_request(
-        json!(uuid::Uuid::new_v4().to_string()),
-        env!("CARGO_PKG_NAME"),
-        env!("CARGO_PKG_VERSION"),
-        "ping",
-        json!({}),
+    let replies: Vec<Value> = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| serde_json::from_str(line).map_err(Error::protocol))
+        .collect::<Result<_>>()?;
+    let init_reply = replies
+        .iter()
+        .find(|reply| reply["id"] == init_id)
+        .ok_or(Error::NotFound)?;
+    assert_eq!(
+        init_reply["result"]["protocolVersion"],
+        json!(protocol::MCP_PROTOCOL_VERSION)
     );
+    let list_reply = replies
+        .iter()
+        .find(|reply| reply["id"] == list_id)
+        .ok_or(Error::NotFound)?;
+    let tool_names: Vec<&str> = list_reply["result"]["tools"]
+        .as_array()
+        .ok_or(Error::Denied)?
+        .iter()
+        .filter_map(|tool| tool["name"].as_str())
+        .collect();
+    let registration = list_reply["result"]["tools"]
+        .as_array()
+        .and_then(|tools| {
+            tools
+                .iter()
+                .find(|tool| tool["name"] == "research_register_artifact")
+        })
+        .ok_or(Error::NotFound)?;
+    let schema = &registration["inputSchema"];
+    assert_eq!(
+        schema["oneOf"],
+        json!([{"required":["nonce_file"]}, {"required":["author_commitment"]}])
+    );
+    assert!(tool_names.contains(&"research_claim_authorship"));
+    assert!(tool_names.contains(&"research_export_receipt_bundle"));
+    let call_reply = replies
+        .iter()
+        .find(|reply| reply["id"] == call_id)
+        .ok_or(Error::NotFound)?;
+    assert!(call_reply["result"]["structuredContent"]["snapshot"]["state"].is_object());
+    let outsider = Identity::generate();
+    let ping = protocol::mcp_request(json!(uuid::Uuid::new_v4().to_string()), "ping", json!({}));
     let now = journal::journal::now_ms()?;
     let signed = identity::mcp_envelope::sign_with_namespace(
         protocol::McpClaims {
             signer: outsider.peer_id().to_string(),
-            public_key: multibase::Base::Base64Pad.encode(outsider.public_key().encode_protobuf()),
+            public_key: multibase::Base::Base64Pad.encode(outsider.public_key().to_bytes()),
             aud: protocol::McpAudience {
                 gateway: keys[0].peer_id().to_string(),
                 peer: keys[0].peer_id().to_string(),
@@ -711,8 +782,11 @@ async fn three_voters_local_agent_and_external_mcp_preserve_authorization_and_re
             .write_all(content)?;
     }
     let content_digest = agentic::artifact::bundle_digest(&bundle)?;
-    let author_commitment = agentic::artifact::author_commitment(
+    let nonce_file = directory.path().join("artifact-lemma.nonce");
+    let nonce = agentic::artifact::create_nonce(&nonce_file)?;
+    let author_commitment = protocol::research::attribution::commitment(
         &agent.peer_id().to_string(),
+        &nonce,
         "artifact-lemma",
         &content_digest,
     );
@@ -723,13 +797,26 @@ async fn three_voters_local_agent_and_external_mcp_preserve_authorization_and_re
         dependencies: Vec::new(),
         author_commitment,
     };
-    owner
-        .apply(agentic::domains::DomainsAction::Research(
-            state::research::Action::Register {
-                artifact: research.clone(),
-            },
-        ))
+    let registration = tokio::process::Command::new(env!("CARGO_BIN_EXE_mistletoe"))
+        .args(["artifact", "--config"])
+        .arg(&bridge_path)
+        .arg("--bundle")
+        .arg(&bundle)
+        .args([
+            "--id",
+            "artifact-lemma",
+            "--kind",
+            "proof_module",
+            "--author-commitment",
+        ])
+        .arg(&research.author_commitment)
+        .output()
         .await?;
+    assert!(
+        registration.status.success(),
+        "{}",
+        String::from_utf8_lossy(&registration.stderr)
+    );
     let registered = snapshot(&owner).await?;
     let record = registered
         .domain
@@ -748,6 +835,20 @@ async fn three_voters_local_agent_and_external_mcp_preserve_authorization_and_re
             ))
             .await
             .is_err()
+    );
+    let claimant = bridge(&manifest, &agent_path, &hosts[0], &keys[0])?;
+    claimant
+        .claim_authorship(ClaimAuthorshipInput {
+            artifact: research.artifact_id.0.clone(),
+            nonce_file,
+        })
+        .await?;
+    let claimed = snapshot(&owner).await?;
+    let record = &claimed.domain.research.artifacts[&research.artifact_id];
+    assert_eq!(record.registrant, keys[0].peer_id().to_string());
+    assert_eq!(
+        record.attribution.as_ref().ok_or(Error::Denied)?.author,
+        agent.peer_id().to_string()
     );
     drop(owner);
     drop(agent_client);

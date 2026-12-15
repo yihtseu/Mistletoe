@@ -1,5 +1,5 @@
 [package]
-name = "federation"
+name = "mistletoe-federation"
 version.workspace = true
 edition.workspace = true
 description = "Library assembly for a local identity and governance authority."

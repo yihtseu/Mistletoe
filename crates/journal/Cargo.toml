@@ -1,5 +1,5 @@
 [package]
-name = "journal"
+name = "mistletoe-journal"
 version.workspace = true
 edition.workspace = true
 description = "Durable governance journals and revocation views without a network node."

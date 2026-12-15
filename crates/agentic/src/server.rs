@@ -85,7 +85,7 @@ impl Runtime {
             config,
             federation,
             key,
-            http: config::http_client(crate::EXECUTION_TIMEOUT_MS)?,
+            http: config::http_client()?,
             execution: Mutex::new(()),
             outbox,
             replay: SyncMutex::new(BTreeMap::new()),
@@ -296,7 +296,7 @@ impl Runtime {
                 {
                     return Err(Error::Denied);
                 }
-                self.admit_execution(pending, &state.domain.agentic)?;
+                self.admit_execution(pending, &state.domain.agentic, actor)?;
                 let permit = self
                     .permits
                     .clone()
@@ -313,7 +313,7 @@ impl Runtime {
                 let (reply, response) = tokio::sync::oneshot::channel();
                 jobs.spawn(async move {
                     let _permit = permit;
-                    let outcome = match runtime.execute(id.clone()).await {
+                    let outcome = match runtime.execute(id.clone(), actor).await {
                         Ok(()) => runtime.execution_outcome(&id).await,
                         Err(error) => Err(error),
                     };
@@ -402,9 +402,6 @@ async fn handler(State(runtime): State<Arc<Runtime>>, request: Request) -> Respo
         }
     };
     let id = request.get("id").cloned().unwrap_or(Value::Null);
-    if let Some(error) = protocol::mcp_version_error(&request) {
-        return (StatusCode::BAD_REQUEST, Json(error)).into_response();
-    }
     let parsed = (|| {
         let method = protocol::mcp_request_method(&request)?;
         let accepts = headers
@@ -480,7 +477,7 @@ async fn handler(State(runtime): State<Arc<Runtime>>, request: Request) -> Respo
     }
     let result = async {
         match method {
-            "server/discover" => Ok(protocol::mcp_discover(env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"))),
+            "initialize" => Ok(protocol::mcp_initialize(env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"))),
             "ping" => Ok(json!({})),
             "tools/list" => Ok(json!({"tools":[
                 protocol::mcp_tool("application_snapshot", "Read replicated state and signed identity history", json!({"type":"object","additionalProperties":false})),

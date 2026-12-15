@@ -18,14 +18,7 @@ fn json<T: serde::Serialize>(value: &T) -> Result<Vec<u8>> {
     serde_json::to_vec(value).map_err(|e| Error::Protocol(e.to_string()))
 }
 fn key(bytes: &[u8]) -> Result<PublicKey> {
-    if bytes.len() > 128 {
-        return Err(Error::Denied);
-    }
-    let key = PublicKey::try_decode_protobuf(bytes).map_err(|_| Error::Denied)?;
-    if key.clone().try_into_ed25519().is_err() {
-        return Err(Error::Denied);
-    }
-    Ok(key)
+    PublicKey::from_bytes(bytes).map_err(|_| Error::Denied)
 }
 /// Validate chair-count and distinct-member majority rules for governance and terminal previews.
 pub fn validate_chairs(chairs: &BTreeMap<String, String>, quorum: usize) -> Result<()> {
@@ -617,7 +610,7 @@ pub fn sign_with_namespace(
     identity: &Identity,
     namespace: &Namespace,
 ) -> Result<()> {
-    let public_key = identity.public_key().encode_protobuf();
+    let public_key = identity.public_key().to_bytes();
     if record.signatures.iter().any(|s| s.public_key == public_key) {
         return Err(Error::Denied);
     }

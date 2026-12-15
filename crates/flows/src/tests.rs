@@ -174,6 +174,13 @@ fn with_context<T>(approved: bool, f: impl FnOnce(&Context<'_>) -> T) -> T {
         now_ms: 1,
         revision: 0,
         core: CoreView {
+            binding: &protocol::TrustBusinessBinding {
+                genesis: String::new(),
+                namespace: String::new(),
+                audience: String::new(),
+                service: String::new(),
+                club: String::new(),
+            },
             admins: &admins,
             members: &members,
         },

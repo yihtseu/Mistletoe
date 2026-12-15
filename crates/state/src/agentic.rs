@@ -533,6 +533,13 @@ mod tests {
                     now_ms,
                     revision,
                     core: CoreView {
+                        binding: &protocol::TrustBusinessBinding {
+                            genesis: String::new(),
+                            namespace: String::new(),
+                            audience: String::new(),
+                            service: String::new(),
+                            club: String::new(),
+                        },
                         admins: &admins,
                         members: &members,
                     },

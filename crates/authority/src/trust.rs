@@ -135,7 +135,7 @@ async fn serve_inner(
     renew_writer: bool,
     stop: impl std::future::Future<Output = ()>,
 ) -> Result<()> {
-    use futures::{AsyncWriteExt, StreamExt};
+    use futures::AsyncWriteExt;
     let mut incoming = node.accept_protocol(&node.namespace().trust_protocol())?;
     let mut tasks = tokio::task::JoinSet::new();
     let permits = Arc::new(tokio::sync::Semaphore::new(32));

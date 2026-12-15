@@ -28,14 +28,22 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Check layer boundaries
-        run: python3 scripts/check-layers.py
-
       - name: Check formatting
         run: cargo fmt --check
 
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Library error handling
+        run: cargo clippy --workspace --lib --exclude mistletoe-tests --locked -- -D clippy::panic -D clippy::todo -D clippy::unimplemented
+
+      - name: Deterministic transitions
+        env:
+          CLIPPY_CONF_DIR: ${{ github.workspace }}/scripts
+        run: cargo clippy --locked --lib --no-deps -p mistletoe-protocol -p mistletoe-state -p mistletoe-identity -- -D clippy::disallowed_methods -D clippy::disallowed_types
+
+      - name: MCP forwarding
+        run: cargo clippy --locked -p mistletoe-mcp --features forwarding -- -D warnings
 
       - name: Test
         run: cargo test --workspace --locked

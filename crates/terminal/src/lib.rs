@@ -1,5 +1,5 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
-//! Terminal assembly helpers. No application-specific policy lives in federated-core.
+//! Terminal assembly helpers. No application-specific policy lives in Mistletoe.
 use std::{net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result, bail};
@@ -22,6 +22,14 @@ pub struct NodeArgs {
     /// Operator-confirmed publicly reachable listen addresses (without local PeerId).
     #[arg(long)]
     pub external: Vec<Multiaddr>,
+    #[arg(long)]
+    pub preferred_network: Vec<node::IpNet>,
+    #[arg(long)]
+    pub excluded_network: Vec<node::IpNet>,
+    #[arg(long)]
+    pub advertised_network: Option<Vec<node::IpNet>>,
+    #[arg(long, default_value_t = node::RoutingPolicy::default().dial_concurrency)]
+    pub dial_concurrency: u8,
     /// Offer relay capacity from this process, independently of game permissions.
     #[arg(long)]
     pub relay: bool,
@@ -54,7 +62,13 @@ impl NodeArgs {
                 bootstrap: self.bootstrap.clone(),
                 discovery_server: self.discovery_server || standalone_relay,
                 lan_discovery: self.lan_discovery,
-                external_addresses: self.external.clone(),
+                routing: node::RoutingPolicy {
+                    external_addresses: self.external.clone(),
+                    preferred_networks: self.preferred_network.clone(),
+                    excluded_networks: self.excluded_network.clone(),
+                    advertised_networks: self.advertised_network.clone(),
+                    dial_concurrency: self.dial_concurrency,
+                },
                 relay: (self.relay || standalone_relay).then_some(RelayConfig {
                     max_circuits: self.relay_circuits,
                     max_circuit_bytes: self.relay_bytes,
@@ -107,29 +121,16 @@ pub struct TargetArgs {
     /// Expected host device identity; verified even through a relay.
     #[arg(long)]
     pub peer: PeerId,
-    /// Candidate addresses ending in /p2p/PEER, tried in order.
+    /// Candidate addresses ending in /p2p/PEER.
     #[arg(long, required = true)]
     pub address: Vec<Multiaddr>,
 }
 
 impl TargetArgs {
     pub async fn connect(&self, node: &Node) -> Result<()> {
-        let suffix = format!("/p2p/{}", self.peer);
-        if self
-            .address
-            .iter()
-            .any(|a| !a.to_string().ends_with(&suffix))
-        {
-            bail!("every candidate address must end with the expected --peer");
-        }
-        let mut errors = Vec::new();
-        for address in &self.address {
-            match node.dial(address.clone()).await {
-                Ok(()) => return Ok(()),
-                Err(error) => errors.push(format!("{address}: {error}")),
-            }
-        }
-        bail!("all connection candidates failed: {}", errors.join("; "))
+        node.dial_candidates(self.peer, self.address.clone(), Duration::from_secs(15))
+            .await?;
+        Ok(())
     }
 }
 

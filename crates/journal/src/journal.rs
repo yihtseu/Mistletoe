@@ -328,7 +328,7 @@ impl SignedCommand {
         Ok(Self {
             payload,
             signature,
-            public_key: identity.public_key().encode_protobuf(),
+            public_key: identity.public_key().to_bytes(),
         })
     }
     pub fn verify_with_namespace<D: Domain>(
@@ -339,8 +339,7 @@ impl SignedCommand {
         if self.payload.len() > crate::protocol::MAX_FRAME {
             return Err(Error::Capacity);
         }
-        let key = identity::PublicKey::try_decode_protobuf(&self.public_key)
-            .map_err(|_| Error::Denied)?;
+        let key = identity::PublicKey::from_bytes(&self.public_key).map_err(|_| Error::Denied)?;
         if !key.verify(
             &[
                 namespace.governance_trusted_domain().as_slice(),

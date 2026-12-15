@@ -1,5 +1,5 @@
 [package]
-name = "authority"
+name = "mistletoe-authority"
 version.workspace = true
 edition.workspace = true
 description = "Local and replicated federation authority service assembly."

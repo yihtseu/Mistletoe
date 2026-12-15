@@ -61,58 +61,69 @@ use futures::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use prost::Message;
 use sha2::{Digest, Sha256};
 
-/// Default organization compiled in through `FEDERATED_CORE_ORGANIZATION` (default `jlucraft`).
+/// Default organization compiled in through `MISTLETOE_ORGANIZATION` (default `jlucraft`).
 macro_rules! organization {
     () => {
-        env!("FEDERATION_PROTOCOL_ORGANIZATION")
+        env!("MISTLETOE_PROTOCOL_ORGANIZATION")
     };
 }
 pub const DEFAULT_ORGANIZATION: &str = organization!();
-pub const MCP_PROTOCOL_VERSION: &str = "2026-07-28";
-pub const MCP_VERSION_META: &str = "io.modelcontextprotocol/protocolVersion";
-pub const MCP_CLIENT_INFO_META: &str = "io.modelcontextprotocol/clientInfo";
-pub const MCP_CLIENT_CAPABILITIES_META: &str = "io.modelcontextprotocol/clientCapabilities";
+pub const ML_DSA_65_PUBLIC_KEY_BYTES: usize = 1952;
+pub const ML_DSA_65_SIGNATURE_BYTES: usize = 3309;
+pub const MCP_PROTOCOL_VERSION: &str = "2025-06-18";
 
-pub fn mcp_metadata(client: &str, version: &str) -> serde_json::Value {
-    serde_json::Value::Object(serde_json::Map::from_iter([
-        (
-            MCP_VERSION_META.into(),
-            serde_json::json!(MCP_PROTOCOL_VERSION),
-        ),
-        (
-            MCP_CLIENT_INFO_META.into(),
-            serde_json::json!({"name":client,"version":version}),
-        ),
-        (MCP_CLIENT_CAPABILITIES_META.into(), serde_json::json!({})),
-    ]))
+pub fn mcp_initialize_params(client: &str, version: &str) -> serde_json::Value {
+    serde_json::json!({
+        "protocolVersion": MCP_PROTOCOL_VERSION,
+        "capabilities": {},
+        "clientInfo": {"name": client, "version": version},
+    })
 }
-pub fn validate_mcp_metadata(request: &serde_json::Value) -> Result<()> {
-    let metadata = request
-        .pointer("/params/_meta")
-        .ok_or_else(|| Error::protocol("MCP request metadata required"))?;
-    let info = &metadata[MCP_CLIENT_INFO_META];
-    if request["jsonrpc"] != "2.0"
-        || metadata[MCP_VERSION_META] != MCP_PROTOCOL_VERSION
-        || !metadata[MCP_CLIENT_CAPABILITIES_META].is_object()
-        || !["name", "version"].iter().all(|key| {
-            info[*key]
-                .as_str()
-                .is_some_and(|value| !value.is_empty() && value.len() <= 256)
-        })
+pub fn validate_mcp_request(request: &serde_json::Value) -> Result<()> {
+    let method = request["method"]
+        .as_str()
+        .filter(|method| !method.is_empty())
+        .ok_or_else(|| Error::protocol("MCP request method required"))?;
+    if request["jsonrpc"] != "2.0" {
+        return Err(Error::protocol("invalid JSON-RPC version"));
+    }
+    if let Some(params) = request.get("params")
+        && !params.is_object()
     {
-        return Err(Error::protocol("invalid MCP request metadata"));
+        return Err(Error::protocol("MCP request params must be an object"));
+    }
+    if method == "initialize" {
+        let params = request
+            .get("params")
+            .and_then(serde_json::Value::as_object)
+            .ok_or_else(|| Error::protocol("MCP initialize params required"))?;
+        let info = params
+            .get("clientInfo")
+            .ok_or_else(|| Error::protocol("MCP clientInfo required"))?;
+        if params
+            .get("protocolVersion")
+            .and_then(serde_json::Value::as_str)
+            != Some(MCP_PROTOCOL_VERSION)
+            || !params
+                .get("capabilities")
+                .is_some_and(serde_json::Value::is_object)
+            || !["name", "version"].iter().all(|key| {
+                info[*key]
+                    .as_str()
+                    .is_some_and(|value| !value.is_empty() && value.len() <= 256)
+            })
+        {
+            return Err(Error::protocol("invalid MCP initialize params"));
+        }
     }
     Ok(())
 }
 
 pub fn mcp_request(
     id: serde_json::Value,
-    client: &str,
-    version: &str,
     method: &str,
-    mut params: serde_json::Value,
+    params: serde_json::Value,
 ) -> serde_json::Value {
-    params["_meta"] = mcp_metadata(client, version);
     serde_json::json!({"jsonrpc":"2.0","id":id,"method":method,"params":params})
 }
 pub fn mcp_success(id: serde_json::Value, result: serde_json::Value) -> serde_json::Value {
@@ -121,28 +132,15 @@ pub fn mcp_success(id: serde_json::Value, result: serde_json::Value) -> serde_js
 pub fn mcp_failure(id: serde_json::Value, code: i64, message: &str) -> serde_json::Value {
     serde_json::json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}})
 }
-pub fn mcp_version_error(request: &serde_json::Value) -> Option<serde_json::Value> {
-    let requested = request["params"]["_meta"][MCP_VERSION_META].as_str();
-    if requested == Some(MCP_PROTOCOL_VERSION) {
-        return None;
-    }
-    let mut error = mcp_failure(
-        request
-            .get("id")
-            .cloned()
-            .unwrap_or(serde_json::Value::Null),
-        -32022,
-        "unsupported protocol version",
-    );
-    error["error"]["data"] =
-        serde_json::json!({"supported":[MCP_PROTOCOL_VERSION],"requested":requested});
-    Some(error)
-}
 pub fn mcp_tool_result(value: serde_json::Value) -> serde_json::Value {
     serde_json::json!({"content":[],"structuredContent":value,"isError":false})
 }
-pub fn mcp_discover(name: &str, version: &str) -> serde_json::Value {
-    serde_json::json!({"resultType":"complete","supportedVersions":[MCP_PROTOCOL_VERSION],"capabilities":{"tools":{}},"_meta":{"io.modelcontextprotocol/serverInfo":{"name":name,"version":version}}})
+pub fn mcp_initialize(name: &str, version: &str) -> serde_json::Value {
+    serde_json::json!({
+        "protocolVersion": MCP_PROTOCOL_VERSION,
+        "capabilities": {"tools": {}},
+        "serverInfo": {"name": name, "version": version},
+    })
 }
 pub fn mcp_tool(
     name: &str,
@@ -152,7 +150,7 @@ pub fn mcp_tool(
     serde_json::json!({"name":name,"description":description,"inputSchema":input_schema})
 }
 pub fn mcp_request_method(request: &serde_json::Value) -> Result<&str> {
-    validate_mcp_metadata(request)?;
+    validate_mcp_request(request)?;
     if !request
         .get("id")
         .is_some_and(|id| id.is_string() || id.is_i64() || id.is_u64())
@@ -185,7 +183,7 @@ pub mod agentic {
     pub const MAX_CAPABILITIES: usize = 2048;
     pub const MAX_TASKS: usize = 2048;
     pub const MAX_JSON_BYTES: usize = 16 * 1024;
-    pub const MAX_LEASE_MS: u64 = 5 * 60 * 1000;
+    pub const MAX_LEASE_MS: u64 = MAX_TASK_TTL_MS;
     pub const MAX_TASK_TTL_MS: u64 = 24 * 60 * 60 * 1000;
     pub const MAX_GRANT_TTL_MS: u64 = 30 * MAX_TASK_TTL_MS;
 
@@ -346,6 +344,25 @@ pub mod agentic {
         Tick,
     }
 
+    /// Accepted actions for an application hosting the agentic and research domains.
+    #[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema, PartialEq, Eq)]
+    #[serde(untagged)]
+    pub enum ApplicationAction {
+        Agentic(Action),
+        Research(super::research::Action),
+    }
+
+    impl From<Action> for ApplicationAction {
+        fn from(action: Action) -> Self {
+            Self::Agentic(action)
+        }
+    }
+    impl From<super::research::Action> for ApplicationAction {
+        fn from(action: super::research::Action) -> Self {
+            Self::Research(action)
+        }
+    }
+
     pub fn task_id(actor: &str, key: &str) -> TaskId {
         let mut commitment = Vec::new();
         commitment.extend_from_slice(actor.as_bytes());
@@ -354,7 +371,8 @@ pub mod agentic {
         TaskId(super::digest(&commitment))
     }
     pub fn action_schema() -> super::Result<serde_json::Value> {
-        serde_json::to_value(schemars::schema_for!(Action)).map_err(super::Error::protocol)
+        serde_json::to_value(schemars::schema_for!(ApplicationAction))
+            .map_err(super::Error::protocol)
     }
 }
 
@@ -381,8 +399,8 @@ pub mod research {
     pub mod merkle {
         use sha2::{Digest, Sha256};
 
-        pub const LEAF_DOMAIN: &[u8] = b"federated-core/research/merkle/leaf/v1";
-        pub const NODE_DOMAIN: &[u8] = b"federated-core/research/merkle/node/v1";
+        pub const LEAF_DOMAIN: &[u8] = b"mistletoe/research/merkle/leaf/v1";
+        pub const NODE_DOMAIN: &[u8] = b"mistletoe/research/merkle/node/v1";
 
         pub fn frame(hasher: &mut Sha256, bytes: &[u8]) {
             hasher.update((bytes.len() as u64).to_be_bytes());
@@ -557,8 +575,7 @@ pub mod research {
         pub content_digest: String,
         pub kind: ArtifactKind,
         pub dependencies: Vec<ArtifactId>,
-        /// Digest-shaped commitment binding the artifact to its author without
-        /// revealing the identity, claimable later through a zero-knowledge proof.
+        /// Salted commitment that an author can open by disclosing the nonce.
         pub author_commitment: String,
     }
 
@@ -578,7 +595,12 @@ pub mod research {
         pub verifier_profile: VerifierProfile,
         pub status: VerificationStatus,
         pub evidence_digest: String,
-        pub executor_signature: String,
+        #[serde(with = "super::base64_pad")]
+        #[schemars(with = "String")]
+        pub executor_public_key: Vec<u8>,
+        #[serde(with = "super::base64_pad")]
+        #[schemars(with = "String")]
+        pub executor_signature: Vec<u8>,
     }
 
     /// Toolchain-agnostic soundness policy carried with every verification
@@ -628,6 +650,19 @@ pub mod research {
         pub detail: String,
     }
 
+    impl SoundnessViolation {
+        pub fn bounded(rule: SoundnessRule, detail: &str) -> Self {
+            let mut end = detail.len().min(super::MAX_SERVICE_METADATA);
+            while !detail.is_char_boundary(end) {
+                end -= 1;
+            }
+            Self {
+                rule,
+                detail: detail[..end].into(),
+            }
+        }
+    }
+
     /// Toolchain-agnostic verification request served by upstream verifier MCP
     /// services. `sources` carries the artifact bundle as a deterministic
     /// path-to-content map so the service needs no external fetches.
@@ -649,8 +684,7 @@ pub mod research {
         pub peak_memory_bytes: u64,
     }
 
-    /// Auditable outcome of one verification run; `evidence_digest` commits to
-    /// the verifier's full evidence log retained off-chain.
+    /// Auditable result of one verification run with a verifier-defined evidence commitment.
     #[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema, PartialEq, Eq)]
     #[serde(deny_unknown_fields)]
     pub struct VerifyOutcome {
@@ -660,6 +694,34 @@ pub mod research {
         pub resource: ResourceUsage,
         pub violations: Vec<SoundnessViolation>,
         pub evidence_digest: String,
+    }
+
+    #[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema, PartialEq, Eq)]
+    #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+    pub enum Action {
+        Register {
+            artifact: ResearchArtifact,
+        },
+        SetResearchVerifier {
+            verifier: VerifierId,
+            enabled: bool,
+        },
+        RecordReceipt {
+            receipt: VerificationReceipt,
+        },
+        /// Governance resolution of an uncertain consensus. `status` is the
+        /// terminal adjudicated status (`Verified` or `Failed`); `note` is the
+        /// signed adjudication rationale recorded for audit.
+        Resolve {
+            artifact: ArtifactId,
+            status: VerificationStatus,
+            note: String,
+        },
+        /// Open the authorship commitment by publishing the claimant's nonce.
+        ClaimAuthorship {
+            artifact: ArtifactId,
+            nonce: String,
+        },
     }
 
     impl ArtifactId {
@@ -709,7 +771,31 @@ pub mod research {
             self.artifact_id.validate()?;
             self.verifier_profile.validate()?;
             super::validate_digest(&self.evidence_digest)?;
-            super::validate_identifier(&self.executor_signature)
+            if self.executor_public_key.len() != super::ML_DSA_65_PUBLIC_KEY_BYTES
+                || self.executor_signature.len() != super::ML_DSA_65_SIGNATURE_BYTES
+            {
+                return Err(super::Error::Denied);
+            }
+            Ok(())
+        }
+
+        pub fn signing_bytes(
+            &self,
+            binding: &super::TrustBusinessBinding,
+            content_digest: &str,
+        ) -> super::Result<Vec<u8>> {
+            let mut bytes = b"mistletoe/research/receipt/v1\0".to_vec();
+            let payload = serde_json::to_vec(&(
+                binding,
+                content_digest,
+                &self.artifact_id,
+                &self.verifier_profile,
+                self.status,
+                &self.evidence_digest,
+            ))
+            .map_err(super::Error::protocol)?;
+            bytes.extend(payload);
+            Ok(bytes)
         }
     }
 
@@ -724,6 +810,17 @@ pub mod research {
         }
     }
 
+    pub fn validate_source_path(path: &str) -> super::Result<()> {
+        super::validate_identifier(path)?;
+        if path.contains(['\\', ':']) || path.split('/').any(|part| matches!(part, "" | "." | ".."))
+        {
+            return Err(super::Error::protocol(
+                "source paths must be relative and normalized",
+            ));
+        }
+        Ok(())
+    }
+
     impl VerifyRequest {
         pub fn validate(&self) -> super::Result<()> {
             self.artifact_id.validate()?;
@@ -735,16 +832,7 @@ pub mod research {
             }
             let mut bytes = 0usize;
             for (path, content) in &self.sources {
-                super::validate_identifier(path)?;
-                if path.starts_with('/')
-                    || path
-                        .split('/')
-                        .any(|part| part.is_empty() || part == ".." || part == ".")
-                {
-                    return Err(super::Error::protocol(
-                        "verification source paths must be relative and normalized",
-                    ));
-                }
+                validate_source_path(path)?;
                 bytes = bytes
                     .checked_add(content.len())
                     .ok_or(super::Error::Capacity)?;
@@ -783,26 +871,12 @@ pub mod research {
         }
     }
 
-    /// Anonymous authorship attribution commitments.
-    ///
-    /// An author commits with `commitment(member, nonce, artifact_id,
-    /// content_digest)` where `nonce` is a high-entropy secret; the commitment
-    /// hides authorship even against enumeration of the member set. Selective
-    /// disclosure later reveals `(member, nonce)` so anyone can recompute and
-    /// match the commitment — a hash-preimage proof of knowledge (a
-    /// zero-knowledge proof in the random-oracle model). The digest-shaped
-    /// commitment leaves room for a future SNARK credential (for example an
-    /// SP1 proof over the same predicate) without changing state transitions.
+    /// Salted authorship commitments opened by publishing the claimant's nonce.
     pub mod attribution {
         use sha2::{Digest, Sha256};
 
-        pub const COMMITMENT_DOMAIN: &[u8] = b"federated-core/research/attribution/v1";
+        pub const COMMITMENT_DOMAIN: &[u8] = b"mistletoe/research/attribution/v1";
         pub const MIN_NONCE_BYTES: usize = 16;
-
-        fn frame(hasher: &mut Sha256, bytes: &[u8]) {
-            hasher.update((bytes.len() as u64).to_be_bytes());
-            hasher.update(bytes);
-        }
 
         /// Digest-shaped authorship commitment binding `(member, nonce)` to an
         /// artifact without revealing either.
@@ -814,10 +888,10 @@ pub mod research {
         ) -> String {
             let mut hasher = Sha256::new();
             hasher.update(COMMITMENT_DOMAIN);
-            frame(&mut hasher, member.as_bytes());
-            frame(&mut hasher, nonce.as_bytes());
-            frame(&mut hasher, artifact_id.as_bytes());
-            frame(&mut hasher, content_digest.as_bytes());
+            super::merkle::frame(&mut hasher, member.as_bytes());
+            super::merkle::frame(&mut hasher, nonce.as_bytes());
+            super::merkle::frame(&mut hasher, artifact_id.as_bytes());
+            super::merkle::frame(&mut hasher, content_digest.as_bytes());
             super::merkle::hex(hasher.finalize())
         }
 
@@ -834,7 +908,9 @@ pub mod research {
 
         /// A nonce must be long enough to keep the commitment hiding.
         pub fn validate_nonce(nonce: &str) -> crate::Result<()> {
-            if nonce.len() < MIN_NONCE_BYTES || nonce.chars().any(char::is_control) {
+            if !(MIN_NONCE_BYTES..=128).contains(&nonce.len())
+                || nonce.chars().any(char::is_control)
+            {
                 return Err(crate::Error::Denied);
             }
             Ok(())
@@ -984,7 +1060,8 @@ pub mod research {
                 verifier_profile: verifier.clone(),
                 status: VerificationStatus::Verified,
                 evidence_digest: digest(),
-                executor_signature: "signature".into(),
+                executor_public_key: vec![0; super::super::ML_DSA_65_PUBLIC_KEY_BYTES],
+                executor_signature: vec![0; super::super::ML_DSA_65_SIGNATURE_BYTES],
             };
             receipt.validate().unwrap();
             let value = serde_json::to_value(&receipt).unwrap();
@@ -1157,21 +1234,19 @@ pub mod research {
 }
 const _: () = assert!(
     namespace::valid_organization(DEFAULT_ORGANIZATION),
-    "FEDERATED_CORE_ORGANIZATION must contain 1-64 lowercase ASCII letters, digits, or hyphens"
+    "MISTLETOE_ORGANIZATION must contain 1-64 lowercase ASCII letters, digits, or hyphens"
 );
 
-pub const KAD_PROTOCOL: &str = concat!("/", organization!(), "/federated-core/kad/1");
-pub const NODE_PROTOCOL: &str = concat!("/", organization!(), "/federated-core/1");
+pub const KAD_PROTOCOL: &str = concat!("/", organization!(), "/mistletoe/kad/1");
+pub const NODE_PROTOCOL: &str = concat!("/", organization!(), "/mistletoe/1");
 pub const GOVERNANCE_TRUSTED_DOMAIN: &[u8] =
     concat!(organization!(), "/governance/trusted/1\0").as_bytes();
-pub const DIRECTORY_PROTOCOL: &str = concat!("/", organization!(), "/federated-core/directory/1");
-pub const GOVERNANCE_PROTOCOL: &str =
-    concat!("/", organization!(), "/federated-core/application/1");
-pub const EVENTS_PROTOCOL: &str =
-    concat!("/", organization!(), "/federated-core/application-events/1");
-pub const RAFT_PROTOCOL: &str = concat!("/", organization!(), "/federated-core/raft/1");
-pub const OPS_PROTOCOL: &str = concat!(organization!(), "/federated-ops/1");
-pub const SESSION_PROTOCOL: &str = concat!("/", organization!(), "/federated-core/session/1");
+pub const DIRECTORY_PROTOCOL: &str = concat!("/", organization!(), "/mistletoe/directory/1");
+pub const GOVERNANCE_PROTOCOL: &str = concat!("/", organization!(), "/mistletoe/application/1");
+pub const EVENTS_PROTOCOL: &str = concat!("/", organization!(), "/mistletoe/application-events/1");
+pub const RAFT_PROTOCOL: &str = concat!("/", organization!(), "/mistletoe/raft/1");
+pub const OPS_PROTOCOL: &str = concat!(organization!(), "/mistletoe-ops/1");
+pub const SESSION_PROTOCOL: &str = concat!("/", organization!(), "/mistletoe/session/1");
 pub const MAX_FRAME: usize = 64 * 1024;
 pub const MAX_SERVICE_METADATA: usize = 512;
 pub const MAX_DIRECTORY_ADDRESSES: usize = 8;
@@ -1299,7 +1374,7 @@ pub struct LlmAttachment {
     pub data: String,
 }
 /// Game-independent instance binding, consumed by external adapters.
-pub const GAME_SESSION_FILE: &str = "federated-core-game-session.json";
+pub const GAME_SESSION_FILE: &str = "mistletoe-game-session.json";
 pub const GAME_ADAPTER_VERSION: u32 = 1;
 /// Maximum number of player entries in one game activity report, inclusive.
 pub const MAX_REPORT_PLAYERS: usize = 256;
@@ -1357,7 +1432,7 @@ pub enum LlmFrame {
 }
 
 /// Identity-authorized, content-addressed documents.
-pub const DOCUMENT_PROTOCOL: &str = concat!("/", organization!(), "/federated-core/documents/1");
+pub const DOCUMENT_PROTOCOL: &str = concat!("/", organization!(), "/mistletoe/documents/1");
 #[derive(Clone, PartialEq, Message)]
 pub struct DocumentRequest {
     #[prost(string, tag = "1")]
@@ -2075,10 +2150,9 @@ pub enum FileNode {
 }
 
 /// Unified, explicitly revoked federation identity history. No qualification expires.
-pub const TRUST_PROTOCOL: &str = concat!("/", organization!(), "/federated-core/trust/1");
-pub const TRUST_SIGNING_DOMAIN: &[u8] =
-    concat!(organization!(), "/federated-core/trust/1\0").as_bytes();
-pub const MAX_TRUST_RECORD: usize = 48 * 1024;
+pub const TRUST_PROTOCOL: &str = concat!("/", organization!(), "/mistletoe/trust/1");
+pub const TRUST_SIGNING_DOMAIN: &[u8] = concat!(organization!(), "/mistletoe/trust/1\0").as_bytes();
+pub const MAX_TRUST_RECORD: usize = 512 * 1024;
 pub const MAX_TRUST_PAGE: usize = 64;
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize, PartialEq, Eq)]

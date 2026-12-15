@@ -62,6 +62,56 @@ async fn transfer(client: &Node, server: &mut Node) -> TestResult {
 }
 
 #[tokio::test]
+async fn multihomed_node_announces_selected_routes_and_authenticates_the_reachable_path()
+-> TestResult {
+    let mut cfg = config("/ip4/127.0.0.1/tcp/0")?;
+    cfg.routing = serde_json::from_value(serde_json::json!({
+        "advertised_networks": ["127.0.0.1/32", "127.0.0.3/32"]
+    }))?;
+    let mut host = Node::start(Identity::generate(), cfg).await?;
+    let peer = host.peer_id();
+    let mut client_config = config("/ip4/127.0.0.1/tcp/0")?;
+    client_config.routing.preferred_networks = vec!["127.0.0.2/32".parse()?];
+    client_config.routing.excluded_networks = vec!["127.0.0.4/32".parse()?];
+    let client = Node::start(Identity::generate(), client_config).await?;
+    let stalled = std::net::TcpListener::bind("127.0.0.2:0")?;
+    let slow = format!(
+        "/ip4/127.0.0.2/tcp/{}/p2p/{peer}",
+        stalled.local_addr()?.port()
+    );
+    let routes = vec![slow.parse()?, host.addresses()[0].clone()];
+    client
+        .dial_candidates(peer, routes, Duration::from_secs(5))
+        .await?;
+    let excluded = format!("/ip4/127.0.0.4/tcp/4101/p2p/{peer}");
+    assert!(matches!(
+        client.dial(excluded.parse()?).await,
+        Err(Error::Denied)
+    ));
+    host.listen_on("/ip4/127.0.0.2/tcp/0".parse()?).await?;
+    host.listen_on("/ip4/127.0.0.3/tcp/0".parse()?).await?;
+    timeout(Duration::from_secs(10), async {
+        loop {
+            let routes = client.peer_addresses(peer).await?;
+            if routes
+                .iter()
+                .any(|addr| addr.to_string().starts_with("/ip4/127.0.0.3/"))
+            {
+                assert_eq!(routes.len(), 2);
+                assert!(routes.iter().all(|addr| host.addresses().contains(addr)));
+                break Ok::<_, Error>(());
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await??;
+    transfer(&client, &mut host).await?;
+    client.shutdown().await?;
+    host.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn default_nodes_publish_dialable_interface_addresses() -> TestResult {
     timeout(Duration::from_secs(30), async {
         let mut server = Node::start(Identity::generate(), NodeConfig::new(protocol::Namespace::builtin())).await?;

@@ -1,5 +1,5 @@
 [package]
-name = "node"
+name = "mistletoe-node"
 version.workspace = true
 edition.workspace = true
 description = "Authenticated federation service transport, discovery, and admission."
@@ -14,6 +14,8 @@ name = "node"
 protocol = { workspace = true }
 identity = { workspace = true }
 journal = { workspace = true }
+ipnet.workspace = true
+serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net", "io-util", "sync", "time", "signal"] }
 libp2p = { workspace = true, features = ["tokio", "tcp", "quic", "noise", "yamux", "identify", "ping", "relay", "dcutr", "macros", "kad", "mdns", "autonat", "dns"] }

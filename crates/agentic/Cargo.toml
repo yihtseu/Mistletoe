@@ -1,5 +1,5 @@
 [package]
-name = "agentic"
+name = "mistletoe-agentic"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -8,6 +8,13 @@ repository.workspace = true
 rust-version.workspace = true
 description = "Permissioned agentic MCP node and local signing bridge."
 
+[lib]
+name = "agentic"
+
+[[bin]]
+name = "mistletoe"
+path = "src/main.rs"
+
 [dependencies]
 federation = { workspace = true }
 protocol = { workspace = true }
@@ -15,13 +22,13 @@ identity = { workspace = true }
 state = { workspace = true }
 journal = { workspace = true }
 mcp = { workspace = true }
-verifier = { workspace = true }
 axum = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net", "io-util", "io-std", "signal", "sync", "time", "process"] }
 serde = { workspace = true, features = ["derive"] }
+schemars = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
-sha2 = { workspace = true }
 reqwest = { workspace = true, default-features = false, features = ["json", "rustls"] }
+rmcp = { workspace = true, features = ["server", "transport-io"] }
 clap = { workspace = true, features = ["derive"] }
 uuid = { workspace = true, features = ["v4"] }
 multibase = { workspace = true }

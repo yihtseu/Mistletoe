@@ -255,7 +255,8 @@ pub(crate) mod fixtures {
             },
             status,
             evidence_digest: digest(&format!("evidence-{verifier}-{toolchain_version}")),
-            executor_signature: format!("signature-{verifier}"),
+            executor_public_key: vec![0; protocol::ML_DSA_65_PUBLIC_KEY_BYTES],
+            executor_signature: vec![0; protocol::ML_DSA_65_SIGNATURE_BYTES],
         }
     }
 
@@ -271,6 +272,7 @@ pub(crate) mod fixtures {
                 .map(|receipt| (receipt.verifier_profile.verifier_id.clone(), receipt))
                 .collect::<BTreeMap<_, _>>(),
             artifact,
+            registrant: "test-member".into(),
             consensus,
             resolution: None,
             attribution,
@@ -283,6 +285,7 @@ pub(crate) mod fixtures {
                 .into_iter()
                 .map(|record| (record.artifact.artifact_id.clone(), record))
                 .collect(),
+            ..ResearchState::default()
         }
     }
 

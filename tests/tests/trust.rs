@@ -328,7 +328,7 @@ impl Fixture {
                 .map(|(i, k)| TrustFounder {
                     member: format!("founder-{i}"),
                     club: format!("club-{i}"),
-                    public_key: k.public_key().encode_protobuf(),
+                    public_key: k.public_key().to_bytes(),
                 })
                 .collect(),
         };
@@ -1203,7 +1203,7 @@ fn genesis_rejects_an_empty_duplicate_or_unpinned_founder_roster() {
     let founder = |member: &str, club: &str, key: &Identity| TrustFounder {
         member: member.into(),
         club: club.into(),
-        public_key: key.public_key().encode_protobuf(),
+        public_key: key.public_key().to_bytes(),
     };
     let pinned = |genesis: &TrustGenesis| TrustState::genesis_digest(genesis).unwrap();
     let empty = TrustGenesis {

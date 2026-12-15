@@ -26,6 +26,13 @@ fn office_activity_and_report_lifecycle_without_game_state() -> Result<()> {
         now_ms: 1,
         revision: 1,
         core: CoreView {
+            binding: &protocol::TrustBusinessBinding {
+                genesis: String::new(),
+                namespace: String::new(),
+                audience: String::new(),
+                service: String::new(),
+                club: String::new(),
+            },
             admins: &admins,
             members: &members,
         },

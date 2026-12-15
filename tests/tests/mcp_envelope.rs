@@ -1,7 +1,7 @@
 use std::sync::{Arc, Barrier};
 
 use identity::{
-    Identity, Keypair,
+    Identity,
     mcp_envelope::{
         self as mcp, Error, Expected, MAX_HEADER_BYTES, MAX_LIFETIME_MS, REPLAY_CAPACITY,
         REPLAY_RETENTION_MS, ReplayCache,
@@ -12,19 +12,12 @@ use protocol::{McpAudience, McpClaims, McpEnvelope};
 use serde_json::{Value, json};
 
 const NOW: u64 = 1_700_000_000_000;
-// Independently generated offline with Python cryptography Ed25519, seed 00..1f.
-const SIGNER: &str = "12D3KooWA4Xop1JaT3MHxwYMkCepYsv4iPVopMXwCz5iHYdBfeSB";
-const PUBLIC_KEY: &str = "CAESIAOhB7/zzhC+HXDdGOdLwJln5NYwm6UNXx3chmQSVTG4";
 const DIGEST: &str = "38be229e778349a0af5d7bc0e1f08f259d2f394d0c79281a8635cc4fb2945d7e";
-const SIGNATURE: &str =
-    "77b6PHI3CYQzxYe2hyc9aFVqxgUW29TT1shhy5FlBN1Ros8f+pyQxMhMuXcQjxV2drC35o9MqO5P3igRAk9GCA==";
 const CANONICAL_REQUEST: &str =
     r#"{"method":"status","params":{"arguments":{"a":"吉林大学","z":[3,{"a":-2,"b":true}]}}}"#;
-const CANONICAL_CLAIMS: &str = r#"{"signer":"12D3KooWA4Xop1JaT3MHxwYMkCepYsv4iPVopMXwCz5iHYdBfeSB","public_key":"CAESIAOhB7/zzhC+HXDdGOdLwJln5NYwm6UNXx3chmQSVTG4","aud":{"gateway":"gateway-1","peer":"peer-1","service":"ops","tool":"status"},"iat_ms":1700000000000,"exp_ms":1700000060000,"nonce":"offline-vector-0001","digest":"38be229e778349a0af5d7bc0e1f08f259d2f394d0c79281a8635cc4fb2945d7e"}"#;
 
 fn identity(seed: [u8; 32]) -> Identity {
-    let key = Keypair::ed25519_from_bytes(seed).unwrap();
-    Identity::import_secret(&key.to_protobuf_encoding().unwrap()).unwrap()
+    Identity::from_seed(seed).unwrap()
 }
 
 fn fixture() -> (Identity, Value, McpClaims) {
@@ -34,8 +27,8 @@ fn fixture() -> (Identity, Value, McpClaims) {
         Some(&json!({"z": [3, {"b": true, "a": -2}], "a": "吉林大学"})),
     );
     let claims = McpClaims {
-        signer: SIGNER.into(),
-        public_key: PUBLIC_KEY.into(),
+        signer: identity.peer_id().to_string(),
+        public_key: Base::Base64Pad.encode(identity.public_key().to_bytes()),
         aud: McpAudience {
             gateway: "gateway-1".into(),
             peer: "peer-1".into(),
@@ -65,17 +58,9 @@ fn expected<'a>(request: &'a Value, cache: &'a ReplayCache) -> Expected<'a> {
 #[test]
 fn mcp_envelope_offline_vector() {
     let (identity, request, claims) = fixture();
-    assert_eq!(identity.peer_id().to_string(), SIGNER);
-    assert_eq!(
-        Base::Base64Pad.encode(identity.public_key().encode_protobuf()),
-        PUBLIC_KEY
-    );
+    let canonical_claims = serde_json::to_vec(&claims).unwrap();
     assert_eq!(serde_json::to_string(&request).unwrap(), CANONICAL_REQUEST);
     assert_eq!(mcp::request_digest(&request).unwrap(), DIGEST);
-    assert_eq!(
-        serde_json::to_vec(&claims).unwrap(),
-        CANONICAL_CLAIMS.as_bytes()
-    );
     assert_eq!(
         mcp::signing_bytes_with_namespace(
             &claims,
@@ -87,7 +72,7 @@ fn mcp_envelope_offline_vector() {
                 .unwrap()
                 .mcp_envelope_domain()
                 .as_slice(),
-            CANONICAL_CLAIMS.as_bytes()
+            canonical_claims.as_slice()
         ]
         .concat()
     );
@@ -97,7 +82,17 @@ fn mcp_envelope_offline_vector() {
         &protocol::Namespace::new("jlucraft", 1).unwrap(),
     )
     .unwrap();
-    assert_eq!(envelope.signature, SIGNATURE);
+    let repeat = mcp::sign_with_namespace(
+        claims.clone(),
+        &identity,
+        &protocol::Namespace::new("jlucraft", 1).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(envelope.signature, repeat.signature);
+    assert_eq!(
+        Base::Base64Pad.decode(&envelope.signature).unwrap().len(),
+        protocol::ML_DSA_65_SIGNATURE_BYTES
+    );
     let header = mcp::encode_header(&envelope).unwrap();
     assert!(!header.contains(['=', '+', '/']));
     assert_eq!(mcp::decode_header(&header).unwrap(), envelope);
@@ -120,17 +115,17 @@ fn mcp_envelope_tampering_every_claim_and_signature() {
     let (identity, request, claims) = fixture();
     let envelope =
         mcp::sign_with_namespace(claims, &identity, &protocol::Namespace::builtin()).unwrap();
-    let other = identity::Keypair::ed25519_from_bytes([42; 32]).unwrap();
+    let other = Identity::from_seed([42; 32]).unwrap();
     let mut changes = Vec::new();
     let mut changed = envelope.clone();
-    changed.claims.signer = other.public().to_peer_id().to_string();
+    changed.claims.signer = other.peer_id().to_string();
     changes.push((changed, Error::SignerMismatch));
     let mut changed = envelope.clone();
-    changed.claims.public_key = Base::Base64Pad.encode(other.public().encode_protobuf());
+    changed.claims.public_key = Base::Base64Pad.encode(other.public_key().to_bytes());
     changes.push((changed, Error::SignerMismatch));
     let mut changed = envelope.clone();
-    changed.claims.public_key = Base::Base64Pad.encode(other.public().encode_protobuf());
-    changed.claims.signer = other.public().to_peer_id().to_string();
+    changed.claims.public_key = Base::Base64Pad.encode(other.public_key().to_bytes());
+    changed.claims.signer = other.peer_id().to_string();
     changes.push((changed, Error::Signature));
     for field in [
         "gateway", "peer", "service", "tool", "iat_ms", "exp_ms", "nonce", "digest",
@@ -147,7 +142,7 @@ fn mcp_envelope_tampering_every_claim_and_signature() {
         changes.push((serde_json::from_value(changed).unwrap(), Error::Signature));
     }
     let mut changed = envelope.clone();
-    changed.signature = Base::Base64Pad.encode([0; 64]);
+    changed.signature = Base::Base64Pad.encode([0; protocol::ML_DSA_65_SIGNATURE_BYTES]);
     changes.push((changed, Error::Signature));
     let cache = ReplayCache::default();
     for (changed, error) in changes {
@@ -473,7 +468,7 @@ fn mcp_envelope_validation_order() {
         mcp::sign_with_namespace(claims, &identity, &protocol::Namespace::builtin()).unwrap();
     let cache = ReplayCache::new(0);
     let context = expected(&request, &cache);
-    envelope.signature = Base::Base64Pad.encode([0; 64]);
+    envelope.signature = Base::Base64Pad.encode([0; protocol::ML_DSA_65_SIGNATURE_BYTES]);
     assert_eq!(
         mcp::verify_with_namespace(&envelope, NOW, &context, &protocol::Namespace::builtin()),
         Err(Error::Signature)

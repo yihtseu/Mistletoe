@@ -1,5 +1,5 @@
 [package]
-name = "terminal"
+name = "mistletoe-terminal"
 version.workspace = true
 edition.workspace = true
 description = "Terminal runtime assembly helpers for federation nodes."

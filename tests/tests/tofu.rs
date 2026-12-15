@@ -21,7 +21,7 @@ async fn identity_genesis_discovery_round_trips_and_bypasses_the_stale_view_gate
             .map(|(i, key)| TrustFounder {
                 member: format!("founder-{i}"),
                 club: format!("club-{i}"),
-                public_key: key.public_key().encode_protobuf(),
+                public_key: key.public_key().to_bytes(),
             })
             .collect(),
     };

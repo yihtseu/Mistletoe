@@ -34,6 +34,7 @@ pub trait Domain:
 
 #[derive(Clone, Copy)]
 pub struct CoreView<'a> {
+    pub binding: &'a protocol::TrustBusinessBinding,
     pub admins: &'a BTreeSet<String>,
     pub members: &'a BTreeMap<String, Member>,
 }
@@ -47,6 +48,7 @@ pub struct Context<'a> {
 impl CoreState {
     pub fn view(&self) -> CoreView<'_> {
         CoreView {
+            binding: &self.identity,
             admins: &self.admins,
             members: &self.members,
         }

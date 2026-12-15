@@ -79,8 +79,30 @@ impl Manifest {
 #[serde(deny_unknown_fields)]
 pub struct Upstream {
     pub url: String,
-    pub tools: Vec<String>,
+    pub tools: BTreeMap<String, ToolExecution>,
     pub bearer_file: Option<PathBuf>,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ToolExecution {
+    pub timeout_ms: u64,
+    pub lease_ms: u64,
+}
+
+impl Default for ToolExecution {
+    fn default() -> Self {
+        Self {
+            timeout_ms: 30_000,
+            lease_ms: 60_000,
+        }
+    }
+}
+
+impl ToolExecution {
+    pub(crate) fn covers_request(self, remaining_ms: u64) -> bool {
+        remaining_ms.saturating_sub(crate::EXECUTION_COMMIT_MARGIN_MS) > self.timeout_ms
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -91,6 +113,8 @@ pub struct NodeConfig {
     pub data_dir: PathBuf,
     pub listen: SocketAddr,
     pub p2p_listen: Vec<String>,
+    #[serde(default)]
+    pub p2p: federation::RoutingPolicy,
     pub upstreams: BTreeMap<String, Upstream>,
     #[serde(default = "default_identity_lease_ms")]
     pub identity_lease_ms: u64,
@@ -119,6 +143,16 @@ impl NodeConfig {
             if upstream.tools.is_empty() {
                 return Err(Error::Denied);
             }
+            for (name, tool) in &upstream.tools {
+                if tool.timeout_ms == 0
+                    || tool.lease_ms > protocol::agentic::MAX_LEASE_MS
+                    || !tool.covers_request(tool.lease_ms)
+                {
+                    return Err(Error::protocol(format!(
+                        "invalid timeout or lease for tool {name}"
+                    )));
+                }
+            }
             if let Some(path) = &upstream.bearer_file {
                 secret(path)?;
             }
@@ -134,6 +168,7 @@ impl NodeConfig {
         config.binding = self.manifest.binding();
         config.max_staleness = Duration::from_millis(self.identity_lease_ms);
         config.consensus = Some(self.manifest.consensus());
+        config.network.routing = self.p2p.clone();
         config.network.listen = self
             .p2p_listen
             .iter()
@@ -168,10 +203,9 @@ pub fn endpoint(value: &str) -> Result<reqwest::Url> {
     }
     Ok(url)
 }
-pub fn http_client(timeout_ms: u64) -> Result<reqwest::Client> {
+pub fn http_client() -> Result<reqwest::Client> {
     reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_millis(timeout_ms))
         .build()
         .map_err(Error::protocol)
 }

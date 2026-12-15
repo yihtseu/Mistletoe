@@ -31,7 +31,7 @@ pub(crate) const fn valid_organization(o: &str) -> bool {
 }
 impl Namespace {
     /// Returns the compile-time default organization namespace selected by
-    /// `FEDERATED_CORE_ORGANIZATION` (default: `jlucraft`), with wire and signing versions 1.
+    /// `MISTLETOE_ORGANIZATION` (default: `jlucraft`), with wire and signing versions 1.
     pub fn builtin() -> Self {
         Self {
             organization: DEFAULT_ORGANIZATION.into(),
@@ -65,57 +65,54 @@ impl Namespace {
     }
     pub fn directory_protocol(&self) -> String {
         format!(
-            "/{}/federated-core/directory/{}",
+            "/{}/mistletoe/directory/{}",
             self.organization, self.wire_version
         )
     }
+    pub fn identity_bind_protocol(&self) -> String {
+        format!("/mistletoe/identity-bind/{}", self.wire_version)
+    }
     pub fn governance_protocol(&self) -> String {
         format!(
-            "/{}/federated-core/application/{}",
+            "/{}/mistletoe/application/{}",
             self.organization, self.wire_version
         )
     }
     pub fn events_protocol(&self) -> String {
         format!(
-            "/{}/federated-core/application-events/{}",
+            "/{}/mistletoe/application-events/{}",
             self.organization, self.wire_version
         )
     }
     pub fn raft_protocol(&self) -> String {
         format!(
-            "/{}/federated-core/raft/{}",
+            "/{}/mistletoe/raft/{}",
             self.organization, self.wire_version
         )
     }
     pub fn session_protocol(&self) -> String {
         format!(
-            "/{}/federated-core/session/{}",
+            "/{}/mistletoe/session/{}",
             self.organization, self.wire_version
         )
     }
     pub fn documents_protocol(&self) -> String {
         format!(
-            "/{}/federated-core/documents/{}",
+            "/{}/mistletoe/documents/{}",
             self.organization, self.wire_version
         )
     }
     pub fn trust_protocol(&self) -> String {
         format!(
-            "/{}/federated-core/trust/{}",
+            "/{}/mistletoe/trust/{}",
             self.organization, self.wire_version
         )
     }
     pub fn kad_protocol(&self) -> String {
-        format!(
-            "/{}/federated-core/kad/{}",
-            self.organization, self.wire_version
-        )
+        format!("/{}/mistletoe/kad/{}", self.organization, self.wire_version)
     }
     pub fn node_protocol(&self) -> String {
-        format!(
-            "/{}/federated-core/{}",
-            self.organization, self.wire_version
-        )
+        format!("/{}/mistletoe/{}", self.organization, self.wire_version)
     }
     pub fn notifications_protocol(&self) -> String {
         format!("/{}/notifications/{}", self.organization, self.wire_version)
@@ -127,7 +124,7 @@ impl Namespace {
         format!("{}-control", self.organization)
     }
     pub fn ops_protocol(&self) -> String {
-        format!("{}/federated-ops/{}", self.organization, self.wire_version)
+        format!("{}/mistletoe-ops/{}", self.organization, self.wire_version)
     }
     pub fn protocol_key(&self, protocol: &str) -> String {
         self.discovery_key("protocol", protocol)
@@ -161,7 +158,7 @@ impl Namespace {
     }
     pub fn trust_signing_domain(&self) -> Vec<u8> {
         format!(
-            "{}/federated-core/trust/{}\0",
+            "{}/mistletoe/trust/{}\0",
             self.organization, self.signing_version
         )
         .into_bytes()
@@ -236,39 +233,33 @@ mod tests {
     #[test]
     fn jlucraft_namespace_golden_bytes() {
         let n = Namespace::new("jlucraft", 1).unwrap();
-        assert_eq!(
-            n.kad_protocol().as_bytes(),
-            b"/jlucraft/federated-core/kad/1"
-        );
-        assert_eq!(n.node_protocol().as_bytes(), b"/jlucraft/federated-core/1");
+        assert_eq!(n.kad_protocol().as_bytes(), b"/jlucraft/mistletoe/kad/1");
+        assert_eq!(n.node_protocol().as_bytes(), b"/jlucraft/mistletoe/1");
         assert_eq!(
             n.directory_protocol().as_bytes(),
-            b"/jlucraft/federated-core/directory/1"
+            b"/jlucraft/mistletoe/directory/1"
         );
         assert_eq!(
             n.governance_protocol().as_bytes(),
-            b"/jlucraft/federated-core/application/1"
+            b"/jlucraft/mistletoe/application/1"
         );
         assert_eq!(
             n.events_protocol().as_bytes(),
-            b"/jlucraft/federated-core/application-events/1"
+            b"/jlucraft/mistletoe/application-events/1"
         );
-        assert_eq!(
-            n.raft_protocol().as_bytes(),
-            b"/jlucraft/federated-core/raft/1"
-        );
-        assert_eq!(n.ops_protocol().as_bytes(), b"jlucraft/federated-ops/1");
+        assert_eq!(n.raft_protocol().as_bytes(), b"/jlucraft/mistletoe/raft/1");
+        assert_eq!(n.ops_protocol().as_bytes(), b"jlucraft/mistletoe-ops/1");
         assert_eq!(
             n.session_protocol().as_bytes(),
-            b"/jlucraft/federated-core/session/1"
+            b"/jlucraft/mistletoe/session/1"
         );
         assert_eq!(
             n.documents_protocol().as_bytes(),
-            b"/jlucraft/federated-core/documents/1"
+            b"/jlucraft/mistletoe/documents/1"
         );
         assert_eq!(
             n.trust_protocol().as_bytes(),
-            b"/jlucraft/federated-core/trust/1"
+            b"/jlucraft/mistletoe/trust/1"
         );
         assert_eq!(
             n.notifications_protocol().as_bytes(),
@@ -281,24 +272,21 @@ mod tests {
             n.governance_trusted_domain(),
             b"jlucraft/governance/trusted/1\0"
         );
-        assert_eq!(
-            n.trust_signing_domain(),
-            b"jlucraft/federated-core/trust/1\0"
-        );
+        assert_eq!(n.trust_signing_domain(), b"jlucraft/mistletoe/trust/1\0");
         assert_eq!(n.protocol_key("p").as_bytes(), b"jlucraft/protocol/p");
         assert_eq!(n.service_key("s").as_bytes(), b"jlucraft/service/s");
     }
     #[test]
     fn default_organization_is_jlucraft_without_override() {
-        if option_env!("FEDERATED_CORE_ORGANIZATION").is_none() {
+        if option_env!("MISTLETOE_ORGANIZATION").is_none() {
             assert_eq!(DEFAULT_ORGANIZATION, "jlucraft");
         }
     }
     #[test]
     fn custom_namespace_changes_protocols_keys_and_domains() {
         let n = Namespace::new("acme", 7).unwrap();
-        assert_eq!(n.node_protocol(), "/acme/federated-core/7");
-        assert_eq!(n.kad_protocol(), "/acme/federated-core/kad/7");
+        assert_eq!(n.node_protocol(), "/acme/mistletoe/7");
+        assert_eq!(n.kad_protocol(), "/acme/mistletoe/kad/7");
         assert_eq!(n.protocol_key("p"), "acme/wire/7/protocol/p");
         assert_eq!(n.service_key("s"), "acme/wire/7/service/s");
         assert_eq!(n.mcp_envelope_domain(), b"acme/mcp/envelope/1\0");
@@ -306,7 +294,7 @@ mod tests {
             n.governance_trusted_domain(),
             b"acme/governance/trusted/1\0"
         );
-        assert_eq!(n.trust_signing_domain(), b"acme/federated-core/trust/1\0");
+        assert_eq!(n.trust_signing_domain(), b"acme/mistletoe/trust/1\0");
         assert_eq!(
             n.resolve_protocol(GOVERNANCE_PROTOCOL),
             n.governance_protocol()

@@ -7,23 +7,14 @@
 //! permissions, or names outside the bundle root.
 use crate::{Error, Result};
 use protocol::research::merkle;
-use sha2::{Digest, Sha256};
 use std::{
     fs,
+    io::Write,
     path::{Path, PathBuf},
 };
 
-const COMMITMENT_DOMAIN: &[u8] = b"federated-core/research/author-commitment/v1";
 const MAX_BUNDLE_FILES: usize = 65_536;
 const MAX_BUNDLE_BYTES: u64 = 1 << 30;
-
-fn frame(hasher: &mut Sha256, bytes: &[u8]) {
-    merkle::frame(hasher, bytes);
-}
-
-fn hex(digest: impl AsRef<[u8]>) -> String {
-    merkle::hex(digest)
-}
 
 fn collect(dir: &Path, prefix: &str, files: &mut Vec<(String, PathBuf)>) -> Result<u64> {
     let mut total = 0u64;
@@ -91,22 +82,27 @@ pub fn bundle_digest(bundle: &Path) -> Result<String> {
     .ok_or(Error::Denied)
 }
 
-/// Digest-shaped commitment binding an artifact to the local signing identity
-/// without exposing key material; the same encoding backs later anonymous
-/// claims through zero-knowledge proofs.
-pub fn author_commitment(signer: &str, artifact_id: &str, content_digest: &str) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(COMMITMENT_DOMAIN);
-    frame(&mut hasher, signer.as_bytes());
-    frame(&mut hasher, artifact_id.as_bytes());
-    frame(&mut hasher, content_digest.as_bytes());
-    hex(hasher.finalize())
+pub fn create_nonce(path: &Path) -> Result<String> {
+    let parent = path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let mut file = tempfile::NamedTempFile::new_in(parent)?;
+    let nonce = format!(
+        "{}{}",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    );
+    file.write_all(nonce.as_bytes())?;
+    file.as_file().sync_all()?;
+    file.persist_noclobber(path).map_err(Error::protocol)?;
+    fs::File::open(parent)?.sync_all()?;
+    Ok(nonce)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write;
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
     fn write_file(root: &Path, relative: &str, content: &[u8]) -> Result<()> {
@@ -179,7 +175,7 @@ mod tests {
         let bundle = tempfile::tempdir()?;
         write_file(bundle.path(), "paper/lemma_1.txt", b"statement")?;
         let leaf = expected_leaf("paper/lemma_1.txt", b"statement");
-        assert_eq!(bundle_digest(bundle.path())?, hex(leaf));
+        assert_eq!(bundle_digest(bundle.path())?, merkle::hex(leaf));
         Ok(())
     }
 
@@ -193,7 +189,7 @@ mod tests {
         let b = expected_leaf("b.txt", b"b");
         let c = expected_leaf("c.txt", b"c");
         let expected = expected_node(expected_node(a, b), expected_node(c, c));
-        assert_eq!(bundle_digest(bundle.path())?, hex(expected));
+        assert_eq!(bundle_digest(bundle.path())?, merkle::hex(expected));
         Ok(())
     }
 
@@ -206,27 +202,5 @@ mod tests {
         std::os::unix::fs::symlink("target.txt", linked.path().join("link.txt"))?;
         assert!(bundle_digest(linked.path()).is_err());
         Ok(())
-    }
-
-    #[test]
-    fn author_commitment_binds_signer_artifact_and_digest() {
-        let signer = "signer-peer";
-        let artifact = "artifact-a";
-        let content = protocol::digest(b"content");
-        let commitment = author_commitment(signer, artifact, &content);
-        assert_eq!(commitment.len(), 64);
-        assert_eq!(commitment, author_commitment(signer, artifact, &content));
-        assert_ne!(
-            commitment,
-            author_commitment("other-peer", artifact, &content)
-        );
-        assert_ne!(
-            commitment,
-            author_commitment(signer, "artifact-b", &content)
-        );
-        assert_ne!(
-            commitment,
-            author_commitment(signer, artifact, &protocol::digest(b"other"))
-        );
     }
 }

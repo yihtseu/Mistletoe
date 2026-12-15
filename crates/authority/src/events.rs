@@ -5,7 +5,6 @@ use crate::{
     journal::JsonFrame,
     protocol::{read_frame, write_frame},
 };
-use futures::StreamExt;
 pub use journal::events::Event;
 use serde::{Deserialize, Serialize};
 use state::Domain;

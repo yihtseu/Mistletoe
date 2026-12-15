@@ -426,7 +426,7 @@ fn verified_envelopes_bind_devices_to_roster_members_and_permissions() {
     let sign = |key: &Identity, service: &str, nonce: &str| {
         let claims = McpClaims {
             signer: key.peer_id().to_string(),
-            public_key: Base::Base64Pad.encode(key.public_key().encode_protobuf()),
+            public_key: Base::Base64Pad.encode(key.public_key().to_bytes()),
             aud: McpAudience {
                 gateway: node.clone(),
                 peer: node.clone(),

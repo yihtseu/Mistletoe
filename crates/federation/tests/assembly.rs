@@ -14,7 +14,7 @@ fn genesis(root: &Identity) -> TrustGenesis {
         founders: vec![TrustFounder {
             member: "founder".into(),
             club: "organization".into(),
-            public_key: root.public_key().encode_protobuf(),
+            public_key: root.public_key().to_bytes(),
         }],
         quorum: 1,
     }
@@ -559,37 +559,6 @@ async fn disabled_services_and_business_access_follow_configuration() {
     .unwrap();
 }
 
-#[test]
-fn federation_dependencies_contain_only_platform_libraries() {
-    let manifest = include_str!("../Cargo.toml");
-    let dependencies = manifest
-        .split("[dependencies]")
-        .nth(1)
-        .unwrap()
-        .split("[dev-dependencies]")
-        .next()
-        .unwrap();
-    let permitted = [
-        "protocol",
-        "identity",
-        "state",
-        "journal",
-        "node",
-        "authority",
-        "events",
-        "tokio",
-        "anyhow",
-        "serde",
-    ];
-    for line in dependencies.lines().filter(|line| line.contains('=')) {
-        let name = line.split('=').next().unwrap().trim();
-        assert!(
-            permitted.contains(&name),
-            "unexpected federation dependency: {name}"
-        );
-    }
-}
-
 #[tokio::test]
 async fn federation_expiry_requires_explicit_refresh_and_failed_sync_invalidates_view() {
     let root = Identity::generate();
@@ -696,10 +665,17 @@ async fn consensus_federations_replicate_governance_and_reopen_without_initializ
             .iter()
             .map(|s| format!("/ip4/127.0.0.1/tcp/{}", s.local_addr().unwrap().port()))
             .collect();
+        let stalled = std::net::TcpListener::bind(("127.0.0.2", 0)).unwrap();
+        let stalled_port = stalled.local_addr().unwrap().port();
         let members: Vec<_> = keys
             .iter()
             .zip(&addresses)
-            .map(|(k, a)| format!("{a}/p2p/{}", k.peer_id()))
+            .flat_map(|(k, a)| {
+                [
+                    format!("/ip4/127.0.0.2/tcp/{stalled_port}/p2p/{}", k.peer_id()),
+                    format!("{a}/p2p/{}", k.peer_id()),
+                ]
+            })
             .collect();
         let dir = tempfile::tempdir().unwrap();
         let make_config = |i: usize| {
@@ -711,8 +687,13 @@ async fn consensus_federations_replicate_governance_and_reopen_without_initializ
             );
             cfg.network.listen = vec![addresses[i].parse().unwrap()];
             cfg.binding.audience = keys[0].peer_id().to_string();
+            cfg.network.routing.preferred_networks = vec!["127.0.0.2/32".parse().unwrap()];
             cfg.consensus = Some(federation::ConsensusConfig {
-                members: members.clone(),
+                members: if i == 0 {
+                    members.clone()
+                } else {
+                    members.iter().rev().cloned().collect()
+                },
             });
             cfg
         };

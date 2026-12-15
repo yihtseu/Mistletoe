@@ -1,5 +1,5 @@
 [package]
-name = "events"
+name = "mistletoe-events"
 version.workspace = true
 edition.workspace = true
 description = "Deterministic office activities, files, reports, and AI budgets."

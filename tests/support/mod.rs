@@ -34,7 +34,7 @@ impl Identities {
                 .map(|(club, key)| TrustFounder {
                     member: format!("chair-{club}"),
                     club: club.clone(),
-                    public_key: key.public_key().encode_protobuf(),
+                    public_key: key.public_key().to_bytes(),
                 })
                 .collect(),
         };

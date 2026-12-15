@@ -1,5 +1,5 @@
 [package]
-name = "tests"
+name = "mistletoe-tests"
 publish = false
 version.workspace = true
 edition.workspace = true
@@ -7,6 +7,9 @@ description = "Cross-library acceptance tests for the federation workspace."
 license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
+
+[lib]
+name = "tests"
 
 [features]
 consensus = ["authority/consensus"]

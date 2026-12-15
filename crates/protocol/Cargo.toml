@@ -1,5 +1,5 @@
 [package]
-name = "protocol"
+name = "mistletoe-protocol"
 version.workspace = true
 edition.workspace = true
 description = "Canonical federation protocol schema and transport-independent errors."

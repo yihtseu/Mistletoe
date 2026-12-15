@@ -29,11 +29,21 @@ pub async fn discover(node: &Node, seeds: &[crate::Multiaddr]) -> Result<Discove
     }
     let mut result = Discovery::default();
     let mut peers = BTreeSet::new();
+    let mut routes = std::collections::BTreeMap::new();
     for address in seeds {
         let Some(crate::AddressProtocol::P2p(peer)) = address.iter().last() else {
             return Err(Error::Protocol("seed address must end with peer".into()));
         };
-        match node.dial(address.clone()).await {
+        routes
+            .entry(peer)
+            .or_insert_with(Vec::new)
+            .push(address.clone());
+    }
+    for (peer, addresses) in routes {
+        match node
+            .dial_candidates(peer, addresses, std::time::Duration::from_secs(15))
+            .await
+        {
             Ok(()) => {
                 peers.insert(peer);
             }

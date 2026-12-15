@@ -10,7 +10,7 @@ pub use identity::{
     trust::{GenesisBuilder, RecordBuilder, TrustState},
 };
 pub use journal::{journal::Journal, trust::TrustView};
-pub use node::{AccessPolicy, NodeConfig, SessionPolicy, attribute_session};
+pub use node::{AccessPolicy, NodeConfig, RoutingPolicy, SessionPolicy, attribute_session};
 pub use protocol::{Error, Namespace, Result, TrustGenesis};
 pub use state::{Domain, EmptyDomain};
 use tokio::{
@@ -69,21 +69,23 @@ impl ConsensusConfig {
                     "consensus members require addresses ending in /p2p/<peer>",
                 ));
             };
-            if members.insert(peer.to_string(), address.clone()).is_some() {
-                return Err(Error::protocol(
-                    "consensus members must have distinct peer identities",
-                ));
+            if !members
+                .entry(peer.to_string())
+                .or_insert_with(std::collections::BTreeSet::new)
+                .insert(addr.to_string())
+            {
+                return Err(Error::protocol("duplicate consensus address"));
             }
         }
         let peers = members
             .into_iter()
             .enumerate()
-            .map(|(index, (peer, address))| {
+            .map(|(index, (peer, addresses))| {
                 (
                     (index + 1) as u64,
                     authority::consensus::Peer {
                         peer,
-                        addresses: vec![address],
+                        addresses: addresses.into_iter().collect(),
                     },
                 )
             })

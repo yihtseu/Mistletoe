@@ -1,5 +1,5 @@
 [package]
-name = "flows"
+name = "mistletoe-flows"
 version.workspace = true
 edition.workspace = true
 description = "Versioned deterministic approval workflows around application domains."

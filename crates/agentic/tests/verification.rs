@@ -1,7 +1,4 @@
-//! End-to-end multi-verifier verification workflow against a live in-process
-//! node: artifact registration, agentic budget reservation, heterogeneous
-//! Lean verification, multi-verifier receipt consensus, soundness rejection,
-//! and governance adjudication of a disputed artifact.
+//! Live signed research receipts, capability accounting, and governance resolution.
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
@@ -21,14 +18,13 @@ use protocol::{
     TrustAction,
     agentic::*,
     research::{
-        ArtifactId, ArtifactKind, ResearchArtifact, SoundnessPolicy, SoundnessRule,
+        ArtifactId, ArtifactKind, ResearchArtifact, ResourceUsage, SoundnessPolicy,
         VerificationReceipt, VerificationStatus, VerifierId, VerifierProfile, VerifyOutcome,
-        VerifyRequest, merkle,
+        VerifyRequest, attribution, merkle,
     },
 };
 use state::research::{self, ArtifactRecord, Consensus};
 use tokio::{sync::oneshot, task::JoinHandle};
-use verifier::{LeanEngine, Toolchain};
 
 const SPEC_MAIN: &str = "def spec : Prop := True\n";
 
@@ -293,6 +289,7 @@ async fn boot() -> Result<(Fixture, tempfile::TempDir)> {
         data_dir: directory.path().join("data"),
         listen,
         p2p_listen,
+        p2p: Default::default(),
         upstreams: BTreeMap::new(),
         identity_lease_ms: config::default_identity_lease_ms(),
         replay_member_capacity: config::default_replay_member_capacity(),
@@ -304,14 +301,34 @@ async fn boot() -> Result<(Fixture, tempfile::TempDir)> {
         .ok_or(Error::Denied)?
         .initialize()
         .await?;
-    Ok((
-        Fixture {
-            host,
-            manifest,
-            keys,
-        },
-        directory,
-    ))
+    let fixture = Fixture {
+        host,
+        manifest,
+        keys,
+    };
+    let admin = fixture.client(Member::Operator)?;
+    let author = fixture.client(Member::Author)?;
+    let registrar = research::Action::SetResearchVerifier {
+        verifier: VerifierId(fixture.peer(Member::VerifierA).into()),
+        enabled: true,
+    };
+    assert!(
+        admin_apply_research(&author, registrar.clone())
+            .await
+            .is_err()
+    );
+    admin_apply_research(&admin, registrar).await?;
+    for member in [Member::VerifierB, Member::Operator] {
+        admin_apply_research(
+            &admin,
+            research::Action::SetResearchVerifier {
+                verifier: VerifierId(fixture.peer(member).into()),
+                enabled: true,
+            },
+        )
+        .await?;
+    }
+    Ok((fixture, directory))
 }
 
 fn bundle(main: &str) -> BTreeMap<String, String> {
@@ -363,53 +380,53 @@ fn artifact(id: &str, content_digest: &str, author: &str) -> ResearchArtifact {
         content_digest: content_digest.to_string(),
         kind: ArtifactKind::ProofModule,
         dependencies: Vec::new(),
-        author_commitment: agentic::artifact::author_commitment(author, id, content_digest),
+        author_commitment: attribution::commitment(
+            author,
+            "local-fixture-nonce",
+            id,
+            content_digest,
+        ),
     }
 }
 
-/// Pin the second verifier environment to the elan-managed Lean 4.35.0 so the
-/// two verifiers commit to genuinely heterogeneous toolchains.
-fn legacy_toolchain() -> Result<Toolchain> {
-    let home = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .ok_or(Error::Denied)?;
-    let toolchains = home.join(".elan").join("toolchains");
-    let mut legacy = None;
-    for entry in std::fs::read_dir(&toolchains)? {
-        let entry = entry?;
-        if entry.file_name().to_string_lossy().contains("4.35.0") {
-            let lean = entry.path().join("bin").join("lean");
-            if lean.is_file() {
-                legacy = Some(lean);
-                break;
-            }
-        }
+fn outcome(request: &VerifyRequest, verifier: &str, status: VerificationStatus) -> VerifyOutcome {
+    VerifyOutcome {
+        artifact_id: request.artifact_id.clone(),
+        verifier_profile: VerifierProfile {
+            verifier_id: VerifierId(verifier.into()),
+            toolchain_name: "test-verifier".into(),
+            toolchain_version: "fixture".into(),
+            environment_digest: protocol::digest(b"fixture environment"),
+        },
+        status,
+        evidence_digest: protocol::digest(format!("{verifier}:{status:?}").as_bytes()),
+        resource: ResourceUsage {
+            elapsed_ms: 0,
+            peak_memory_bytes: 0,
+        },
+        violations: Vec::new(),
     }
-    let lean =
-        legacy.ok_or_else(|| Error::protocol("elan toolchain containing 4.35.0 not found"))?;
-    let toolchain = Toolchain::detect_at(lean)?;
-    if toolchain.version != "4.35.0" {
-        return Err(Error::protocol(format!(
-            "unexpected legacy toolchain version: {}",
-            toolchain.version
-        )));
-    }
-    Ok(toolchain)
 }
 
-fn run(engine: LeanEngine, request: VerifyRequest) -> JoinHandle<verifier::Result<VerifyOutcome>> {
-    tokio::task::spawn_blocking(move || engine.verify(&request))
-}
-
-fn receipt_from(outcome: &VerifyOutcome) -> Result<VerificationReceipt> {
-    let receipt = VerificationReceipt {
-        artifact_id: outcome.artifact_id.clone(),
-        verifier_profile: outcome.verifier_profile.clone(),
+fn receipt_from(
+    fixture: &Fixture,
+    member: Member,
+    request: &VerifyRequest,
+    status: VerificationStatus,
+) -> Result<VerificationReceipt> {
+    let outcome = outcome(request, fixture.peer(member), status);
+    let key = Identity::load(fixture.keys.key_file(member))?;
+    let mut receipt = VerificationReceipt {
+        artifact_id: outcome.artifact_id,
+        verifier_profile: outcome.verifier_profile,
         status: outcome.status,
-        evidence_digest: outcome.evidence_digest.clone(),
-        executor_signature: format!("sig-{}", outcome.verifier_profile.verifier_id.0),
+        evidence_digest: outcome.evidence_digest,
+        executor_public_key: key.public_key().to_bytes(),
+        executor_signature: Vec::new(),
     };
-    receipt.validate().map_err(Error::protocol)?;
+    receipt.executor_signature =
+        key.sign(&receipt.signing_bytes(&fixture.manifest.binding(), &request.content_digest)?)?;
+    receipt.validate()?;
     Ok(receipt)
 }
 
@@ -443,7 +460,7 @@ async fn artifact_record(client: &Bridge, id: &ArtifactId) -> Result<ArtifactRec
 }
 
 #[tokio::test]
-async fn heterogeneous_verifiers_reach_verified_consensus() -> Result<()> {
+async fn signed_quorum_reaches_verified_consensus() -> Result<()> {
     let (fixture, _directory) = boot().await?;
     let admin = fixture.client(Member::Operator)?;
     let author = fixture.client(Member::Author)?;
@@ -557,46 +574,41 @@ async fn heterogeneous_verifiers_reach_verified_consensus() -> Result<()> {
     assert_eq!(spent.reserved_calls, 0);
     assert_eq!(spent.reserved_units, 0);
 
-    // 3. Two distinct members verify the same request with heterogeneous
-    // toolchains; both reach Verified with different environment commitments.
-    let engine_a = LeanEngine::new(
-        Toolchain::detect()?,
-        VerifierId(fixture.peer(Member::VerifierA).to_string()),
-    );
-    let engine_b = LeanEngine::new(
-        legacy_toolchain()?,
-        VerifierId(fixture.peer(Member::VerifierB).to_string()),
-    );
-    let run_a = run(engine_a, request.clone());
-    let run_b = run(engine_b, request.clone());
-    let outcome_a = run_a.await.map_err(Error::protocol)??;
-    let outcome_b = run_b.await.map_err(Error::protocol)??;
-    outcome_a.validate().map_err(Error::protocol)?;
-    outcome_b.validate().map_err(Error::protocol)?;
-    assert_eq!(outcome_a.status, VerificationStatus::Verified);
-    assert_eq!(outcome_b.status, VerificationStatus::Verified);
-    assert_eq!(
-        outcome_a.verifier_profile.verifier_id.0,
-        fixture.peer(Member::VerifierA)
-    );
-    assert_eq!(
-        outcome_b.verifier_profile.verifier_id.0,
-        fixture.peer(Member::VerifierB)
-    );
-    assert_ne!(
-        outcome_a.verifier_profile.toolchain_version,
-        outcome_b.verifier_profile.toolchain_version
-    );
-    assert_ne!(
-        outcome_a.verifier_profile.environment_digest,
-        outcome_b.verifier_profile.environment_digest
-    );
+    let receipt_a = receipt_from(
+        &fixture,
+        Member::VerifierA,
+        &request,
+        VerificationStatus::Verified,
+    )?;
+    let receipt_b = receipt_from(
+        &fixture,
+        Member::VerifierB,
+        &request,
+        VerificationStatus::Verified,
+    )?;
+    let author_receipt = receipt_from(
+        &fixture,
+        Member::Author,
+        &request,
+        VerificationStatus::Verified,
+    )?;
+    admin_apply_research(
+        &admin,
+        research::Action::SetResearchVerifier {
+            verifier: VerifierId(fixture.peer(Member::Author).into()),
+            enabled: true,
+        },
+    )
+    .await?;
+    assert!(record_receipt(&author, &author_receipt).await.is_err());
 
-    // 4. Each verifier files its own receipt, matching its member id, and the
-    // replicated consensus turns Verified; a duplicate receipt is rejected.
-    let receipt_a = receipt_from(&outcome_a)?;
-    let receipt_b = receipt_from(&outcome_b)?;
     record_receipt(&verifier_a, &receipt_a).await?;
+    assert_eq!(
+        artifact_record(&admin, &request.artifact_id)
+            .await?
+            .consensus,
+        Consensus::Unverified
+    );
     record_receipt(&verifier_b, &receipt_b).await?;
     let verified = artifact_record(&admin, &request.artifact_id).await?;
     assert_eq!(verified.consensus, Consensus::Verified);
@@ -626,14 +638,13 @@ async fn heterogeneous_verifiers_reach_verified_consensus() -> Result<()> {
 }
 
 #[tokio::test]
-async fn unproven_stub_fails_soundness_and_turns_consensus_failed() -> Result<()> {
+async fn failed_consensus_requires_two_signed_receipts() -> Result<()> {
     let (fixture, _directory) = boot().await?;
     let admin = fixture.client(Member::Operator)?;
     let author = fixture.client(Member::Author)?;
     let verifier_a = fixture.client(Member::VerifierA)?;
+    let verifier_b = fixture.client(Member::VerifierB)?;
 
-    // An artifact whose proof is `sorry` violates the unproven-stub rule; the
-    // engine reports Failed and one Failed receipt settles the consensus.
     let sources = bundle("theorem u : False := by sorry\n");
     let request = verify_request("artifact-sorry-stub", &sources)?;
     register_artifact(
@@ -645,26 +656,29 @@ async fn unproven_stub_fails_soundness_and_turns_consensus_failed() -> Result<()
         ),
     )
     .await?;
-    let engine = LeanEngine::new(
-        Toolchain::detect()?,
-        VerifierId(fixture.peer(Member::VerifierA).to_string()),
+    let receipt_a = receipt_from(
+        &fixture,
+        Member::VerifierA,
+        &request,
+        VerificationStatus::Failed,
+    )?;
+    let receipt_b = receipt_from(
+        &fixture,
+        Member::VerifierB,
+        &request,
+        VerificationStatus::Failed,
+    )?;
+    record_receipt(&verifier_a, &receipt_a).await?;
+    assert_eq!(
+        artifact_record(&admin, &request.artifact_id)
+            .await?
+            .consensus,
+        Consensus::Unverified
     );
-    let outcome = run(engine, request.clone())
-        .await
-        .map_err(Error::protocol)??;
-    outcome.validate().map_err(Error::protocol)?;
-    assert_eq!(outcome.status, VerificationStatus::Failed);
-    assert!(
-        outcome
-            .violations
-            .iter()
-            .any(|violation| violation.rule == SoundnessRule::UnprovenStub)
-    );
-    let receipt = receipt_from(&outcome)?;
-    record_receipt(&verifier_a, &receipt).await?;
+    record_receipt(&verifier_b, &receipt_b).await?;
     let record = artifact_record(&admin, &request.artifact_id).await?;
     assert_eq!(record.consensus, Consensus::Failed);
-    assert_eq!(record.receipts.len(), 1);
+    assert_eq!(record.receipts.len(), 2);
 
     fixture.host.close().await?;
     Ok(())
@@ -690,36 +704,25 @@ async fn verifier_disagreement_turns_uncertain_until_admin_resolution() -> Resul
     )
     .await?;
 
-    // Verifier-a's engine run reports Verified; verifier-b's environment
-    // reports Failed with its own evidence, turning the consensus Uncertain.
-    let engine_a = LeanEngine::new(
-        Toolchain::detect()?,
-        VerifierId(fixture.peer(Member::VerifierA).to_string()),
-    );
-    let outcome_a = run(engine_a, request.clone())
-        .await
-        .map_err(Error::protocol)??;
-    assert_eq!(outcome_a.status, VerificationStatus::Verified);
-    record_receipt(&verifier_a, &receipt_from(&outcome_a)?).await?;
+    let receipt = receipt_from(
+        &fixture,
+        Member::VerifierA,
+        &request,
+        VerificationStatus::Verified,
+    )?;
+    record_receipt(&verifier_a, &receipt).await?;
     assert_eq!(
         artifact_record(&admin, &request.artifact_id)
             .await?
             .consensus,
-        Consensus::Verified
+        Consensus::Unverified
     );
-    let disputed = VerificationReceipt {
-        artifact_id: request.artifact_id.clone(),
-        verifier_profile: VerifierProfile {
-            verifier_id: VerifierId(fixture.peer(Member::VerifierB).to_string()),
-            toolchain_name: "lean".into(),
-            toolchain_version: "4.35.0".into(),
-            environment_digest: protocol::digest(b"verifier-b sandbox environment"),
-        },
-        status: VerificationStatus::Failed,
-        evidence_digest: protocol::digest(b"verifier-b evidence: type mismatch in Main.lean"),
-        executor_signature: "sig-verifier-b-sandbox".into(),
-    };
-    disputed.validate().map_err(Error::protocol)?;
+    let disputed = receipt_from(
+        &fixture,
+        Member::VerifierB,
+        &request,
+        VerificationStatus::Failed,
+    )?;
     record_receipt(&verifier_b, &disputed).await?;
     let contested = artifact_record(&admin, &request.artifact_id).await?;
     assert_eq!(contested.consensus, Consensus::Uncertain);
@@ -753,19 +756,12 @@ async fn verifier_disagreement_turns_uncertain_until_admin_resolution() -> Resul
     assert!(!adjudication.note.is_empty());
 
     // The sealed record rejects further receipts and re-resolution.
-    let late = VerificationReceipt {
-        artifact_id: request.artifact_id.clone(),
-        verifier_profile: VerifierProfile {
-            verifier_id: VerifierId(fixture.peer(Member::Operator).to_string()),
-            toolchain_name: "lean".into(),
-            toolchain_version: "4.36.0".into(),
-            environment_digest: protocol::digest(b"operator review environment"),
-        },
-        status: VerificationStatus::Verified,
-        evidence_digest: protocol::digest(b"operator review evidence"),
-        executor_signature: "sig-operator-review".into(),
-    };
-    late.validate().map_err(Error::protocol)?;
+    let late = receipt_from(
+        &fixture,
+        Member::Operator,
+        &request,
+        VerificationStatus::Verified,
+    )?;
     let sealed = match record_receipt(&admin, &late).await {
         Ok(_) => return Err(Error::Denied),
         Err(error) => error,

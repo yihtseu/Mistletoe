@@ -1,6 +1,6 @@
 //! Compile-time default federation organization.
 const DEFAULT_ORGANIZATION: &str = "jlucraft";
-const INPUT: &str = "FEDERATED_CORE_ORGANIZATION";
+const INPUT: &str = "MISTLETOE_ORGANIZATION";
 
 fn main() -> Result<(), String> {
     println!("cargo:rerun-if-env-changed={INPUT}");
@@ -13,6 +13,6 @@ fn main() -> Result<(), String> {
     if organization.contains(char::is_control) {
         return Err(format!("{INPUT} must not contain control characters"));
     }
-    println!("cargo:rustc-env=FEDERATION_PROTOCOL_ORGANIZATION={organization}");
+    println!("cargo:rustc-env=MISTLETOE_PROTOCOL_ORGANIZATION={organization}");
     Ok(())
 }

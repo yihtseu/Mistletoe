@@ -1,4 +1,4 @@
-//! Crash-fault consensus over authenticated Federated Core streams. No HTTP control plane.
+//! Crash-fault consensus over authenticated Mistletoe streams. No HTTP control plane.
 use state::Domain;
 mod network;
 use crate::{

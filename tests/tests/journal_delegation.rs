@@ -110,7 +110,7 @@ impl Fixture {
         let (tool, args) = journal::mcp::request_tool(&request).unwrap();
         let claims = McpClaims {
             signer: key.peer_id().to_string(),
-            public_key: Base::Base64Pad.encode(key.public_key().encode_protobuf()),
+            public_key: Base::Base64Pad.encode(key.public_key().to_bytes()),
             aud: McpAudience {
                 gateway: self.relay.peer_id().to_string(),
                 peer: self.admin.peer_id().to_string(),
@@ -291,7 +291,10 @@ fn delegation_maps_digest_format_signature_time_replay_and_capacity() {
         match kind {
             "digest" => envelope.claims.digest = "0".repeat(64),
             "format" => envelope.signature = "bad".into(),
-            "signature" => envelope.signature = Base::Base64Pad.encode([0; 64]),
+            "signature" => {
+                envelope.signature =
+                    Base::Base64Pad.encode([0; protocol::ML_DSA_65_SIGNATURE_BYTES])
+            }
             "expired" => {
                 envelope.claims.iat_ms = NOW - 60_001;
                 envelope.claims.exp_ms = NOW - 1;
@@ -647,7 +650,7 @@ async fn delegation_consensus_execute_accepts_signer_and_rejects_replay_and_chan
                 mcp::sign_with_namespace(
                     McpClaims {
                         signer: f.admin.peer_id().to_string(),
-                        public_key: Base::Base64Pad.encode(f.admin.public_key().encode_protobuf()),
+                        public_key: Base::Base64Pad.encode(f.admin.public_key().to_bytes()),
                         aud: McpAudience {
                             peer: node.peer_id().to_string(),
                             gateway: f.relay.peer_id().to_string(),

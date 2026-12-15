@@ -1,5 +1,5 @@
 [package]
-name = "state"
+name = "mistletoe-state"
 version.workspace = true
 edition.workspace = true
 description = "Deterministic federation governance transitions and domain state."

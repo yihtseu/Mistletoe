@@ -298,13 +298,11 @@ impl PublicIdentity {
     pub fn from_identity(identity: &Identity) -> Self {
         Self {
             peer: identity.peer_id().to_string(),
-            public_key: identity.public_key().encode_protobuf(),
+            public_key: identity.public_key().to_bytes(),
         }
     }
     pub fn validate(&self) -> Result<()> {
-        let key =
-            identity::PublicKey::try_decode_protobuf(&self.public_key).map_err(Error::protocol)?;
-        key.clone().try_into_ed25519().map_err(Error::protocol)?;
+        let key = identity::PublicKey::from_bytes(&self.public_key).map_err(Error::protocol)?;
         if key.to_peer_id().to_string() != self.peer {
             return Err(Error::Denied);
         }

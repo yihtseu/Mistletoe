@@ -7,12 +7,11 @@ use serde_json::Value;
 
 use crate::{Identity, PeerId, PublicKey};
 
-pub const MAX_HEADER_BYTES: usize = 4 * 1024;
+pub const MAX_HEADER_BYTES: usize = 16 * 1024;
 pub const MAX_LIFETIME_MS: u64 = 60_000;
 pub const REPLAY_RETENTION_MS: u64 = 30_000;
 pub const REPLAY_CAPACITY: usize = 65_536;
 const MAX_JSON_BYTES: usize = MAX_HEADER_BYTES / 4 * 3;
-const ED25519_SIGNATURE_BYTES: usize = 64;
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum Error {
@@ -133,11 +132,11 @@ fn bounded_json(envelope: &McpEnvelope) -> Result<Vec<u8>> {
     if fields.iter().any(|s| s.len() > MAX_JSON_BYTES)
         || fields.iter().map(|s| s.len()).sum::<usize>() > MAX_JSON_BYTES
     {
-        return Err(Error::Format("header exceeds 4 KiB"));
+        return Err(Error::Format("header exceeds 16 KiB"));
     }
     let bytes = json(envelope)?;
     if bytes.len() > MAX_JSON_BYTES {
-        return Err(Error::Format("header exceeds 4 KiB"));
+        return Err(Error::Format("header exceeds 16 KiB"));
     }
     Ok(bytes)
 }
@@ -173,18 +172,15 @@ fn decoded(envelope: &McpEnvelope) -> Result<(PublicKey, PeerId, Vec<u8>)> {
         return Err(Error::Format("nonce or digest"));
     }
     let key_bytes = decode_base64(Base::Base64Pad, &c.public_key)?;
-    let key = PublicKey::try_decode_protobuf(&key_bytes)
-        .map_err(|_| Error::Format("protobuf public key"))?;
-    if key.clone().try_into_ed25519().is_err() {
-        return Err(Error::Format("public key must be Ed25519"));
-    }
+    let key =
+        PublicKey::from_bytes(&key_bytes).map_err(|_| Error::Format("ML-DSA-65 public key"))?;
     let signer = c
         .signer
         .parse::<PeerId>()
         .map_err(|_| Error::Format("signer peer ID"))?;
     let signature = decode_base64(Base::Base64Pad, &envelope.signature)?;
-    if signature.len() != ED25519_SIGNATURE_BYTES {
-        return Err(Error::Format("Ed25519 signature length"));
+    if signature.len() != protocol::ML_DSA_65_SIGNATURE_BYTES {
+        return Err(Error::Format("ML-DSA-65 signature length"));
     }
     Ok((key, signer, signature))
 }
@@ -212,7 +208,7 @@ pub fn sign_with_namespace(
 ) -> Result<McpEnvelope> {
     let mut envelope = McpEnvelope {
         claims,
-        signature: Base::Base64Pad.encode([0; ED25519_SIGNATURE_BYTES]),
+        signature: Base::Base64Pad.encode([0; protocol::ML_DSA_65_SIGNATURE_BYTES]),
     };
     let (key, signer, _) = decoded(&envelope)?;
     if key.to_peer_id() != signer || key != identity.public_key() {

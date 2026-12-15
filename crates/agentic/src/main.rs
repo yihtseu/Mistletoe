@@ -1,22 +1,21 @@
 use agentic::{
-    Error, Result, SERVICE, artifact,
-    bridge::Bridge,
+    Error, Result, SERVICE,
+    bridge::{Bridge, ClaimAuthorshipInput, RegisterArtifactInput},
     config::{self, BridgeConfig, Manifest},
     domains::DomainsAction,
     server::Runtime,
 };
 use clap::{Parser, Subcommand};
 use federation::{GenesisBuilder, Identity, Namespace, RecordBuilder};
-use protocol::{
-    TrustAction,
-    research::{ArtifactId, ArtifactKind, VerificationReceipt, VerifierId, VerifyRequest},
-};
+use protocol::TrustAction;
 use serde_json::json;
 use std::path::PathBuf;
-use verifier::{LeanEngine, Toolchain};
 
 #[derive(Parser)]
-#[command(about = "Permissioned agentic MCP node and local signing bridge")]
+#[command(
+    name = "mistletoe",
+    about = "Permissioned agentic MCP node and local signing bridge"
+)]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -94,36 +93,14 @@ enum Command {
     Artifact {
         #[arg(long)]
         config: PathBuf,
-        #[arg(long)]
-        bundle: PathBuf,
-        #[arg(long)]
-        id: String,
-        #[arg(long)]
-        kind: String,
-        #[arg(long)]
-        dependency: Vec<String>,
-        #[arg(long)]
-        author_commitment: Option<String>,
-    },
-    Verify {
-        #[arg(long)]
-        config: PathBuf,
-        #[arg(long)]
-        request: PathBuf,
-        #[arg(long)]
-        verifier: String,
-        #[arg(long)]
-        lean: Option<PathBuf>,
-        #[arg(long)]
-        submit: bool,
+        #[command(flatten)]
+        input: RegisterArtifactInput,
     },
     Claim {
         #[arg(long)]
         config: PathBuf,
-        #[arg(long)]
-        artifact: String,
-        #[arg(long)]
-        nonce: String,
+        #[command(flatten)]
+        input: ClaimAuthorshipInput,
     },
 }
 fn append(
@@ -162,7 +139,7 @@ async fn run(cli: Cli) -> Result<()> {
             key.save_new(&output)?;
             println!(
                 "{}",
-                json!({"peer":key.peer_id().to_string(),"public_key":multibase::Base::Base64Pad.encode(key.public_key().encode_protobuf())})
+                json!({"peer":key.peer_id().to_string(),"public_key":multibase::Base::Base64Pad.encode(key.public_key().to_bytes())})
             );
         }
         Command::Genesis {
@@ -318,105 +295,13 @@ async fn run(cli: Cli) -> Result<()> {
             )?;
             config::atomic_json(&output, &record)?;
         }
-        Command::Artifact {
-            config,
-            bundle,
-            id,
-            kind,
-            dependency,
-            author_commitment,
-        } => {
-            let config: BridgeConfig = config::read_json(&config)?;
-            let kind = match kind.as_str() {
-                "formal_spec" => ArtifactKind::FormalSpec,
-                "proof_module" => ArtifactKind::ProofModule,
-                "code_module" => ArtifactKind::CodeModule,
-                "dataset" => ArtifactKind::Dataset,
-                "experiment" => ArtifactKind::Experiment,
-                _ => {
-                    return Err(Error::protocol(
-                        "kind must be formal_spec, proof_module, code_module, dataset, or experiment",
-                    ));
-                }
-            };
-            let content_digest = artifact::bundle_digest(&bundle)?;
-            let author_commitment = match author_commitment {
-                Some(commitment) => commitment,
-                None => {
-                    let signer = Identity::load(&config.key_file)?.peer_id().to_string();
-                    artifact::author_commitment(&signer, &id, &content_digest)
-                }
-            };
-            let research = protocol::research::ResearchArtifact {
-                artifact_id: ArtifactId(id),
-                content_digest,
-                kind,
-                dependencies: dependency.into_iter().map(ArtifactId).collect(),
-                author_commitment,
-            };
-            research.validate()?;
-            let result = Bridge::new(config)?
-                .apply(DomainsAction::Research(state::research::Action::Register {
-                    artifact: research.clone(),
-                }))
-                .await?;
-            println!("{}", json!({"artifact": research, "result": result}));
+        Command::Artifact { config, input } => {
+            let bridge = Bridge::new(config::read_json(&config)?)?;
+            println!("{}", bridge.register_artifact(input).await?);
         }
-        Command::Verify {
-            config,
-            request,
-            verifier,
-            lean,
-            submit,
-        } => {
-            let config: BridgeConfig = config::read_json(&config)?;
-            let request: VerifyRequest = config::read_json(&request)?;
-            let toolchain = match lean {
-                Some(path) => Toolchain::detect_at(path)?,
-                None => Toolchain::detect()?,
-            };
-            let engine = LeanEngine::new(toolchain, VerifierId(verifier));
-            let outcome = engine.verify(&request)?;
-            outcome.validate()?;
-            let mut body = json!({"outcome": outcome});
-            if submit {
-                // The signed journal command binds this receipt to the local
-                // signing identity; the peer id records who executed the run.
-                let signer = Identity::load(&config.key_file)?.peer_id().to_string();
-                let receipt = VerificationReceipt {
-                    artifact_id: outcome.artifact_id.clone(),
-                    verifier_profile: outcome.verifier_profile.clone(),
-                    status: outcome.status,
-                    evidence_digest: outcome.evidence_digest.clone(),
-                    executor_signature: signer,
-                };
-                receipt.validate()?;
-                let result = Bridge::new(config)?
-                    .apply(DomainsAction::Research(
-                        state::research::Action::RecordReceipt {
-                            receipt: receipt.clone(),
-                        },
-                    ))
-                    .await?;
-                body["receipt"] = json!(receipt);
-                body["result"] = result;
-            }
-            println!("{body}");
-        }
-        Command::Claim {
-            config,
-            artifact,
-            nonce,
-        } => {
-            let result = Bridge::new(config::read_json(&config)?)?
-                .apply(DomainsAction::Research(
-                    state::research::Action::ClaimAuthorship {
-                        artifact: ArtifactId(artifact.clone()),
-                        nonce,
-                    },
-                ))
-                .await?;
-            println!("{}", json!({"artifact": artifact, "result": result}));
+        Command::Claim { config, input } => {
+            let bridge = Bridge::new(config::read_json(&config)?)?;
+            println!("{}", bridge.claim_authorship(input).await?);
         }
     }
     Ok(())

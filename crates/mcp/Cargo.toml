@@ -1,5 +1,5 @@
 [package]
-name = "mcp"
+name = "mistletoe-mcp"
 version.workspace = true
 edition.workspace = true
 description = "Reusable signed-envelope MCP authentication and relay forwarding."

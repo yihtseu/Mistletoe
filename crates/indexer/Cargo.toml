@@ -1,5 +1,5 @@
 [package]
-name = "indexer"
+name = "mistletoe-indexer"
 version.workspace = true
 edition.workspace = true
 description = "Read-only research artifact index and public verification badges."

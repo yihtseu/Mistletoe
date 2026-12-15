@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use state::{
     Context, Domain, Result,
     agentic::{Agentic, AgenticState},
-    research::{Action as ResearchAction, Research, ResearchState},
+    research::{Research, ResearchState},
 };
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -19,26 +19,7 @@ pub struct DomainsState {
     pub research: ResearchState,
 }
 
-/// Both variants serialize exactly like their inner domain action, so the wire
-/// format of existing agentic actions is unchanged. Deserialization tries the
-/// agentic action types before the research ones; the `type` tags are disjoint.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(untagged)]
-pub enum DomainsAction {
-    Agentic(protocol::agentic::Action),
-    Research(ResearchAction),
-}
-
-impl From<protocol::agentic::Action> for DomainsAction {
-    fn from(action: protocol::agentic::Action) -> Self {
-        Self::Agentic(action)
-    }
-}
-impl From<ResearchAction> for DomainsAction {
-    fn from(action: ResearchAction) -> Self {
-        Self::Research(action)
-    }
-}
+pub use protocol::agentic::ApplicationAction as DomainsAction;
 
 impl Domain for Domains {
     type State = DomainsState;
@@ -105,6 +86,7 @@ mod tests {
                     dependencies: Vec::new(),
                     author_commitment: protocol::digest(b"author"),
                 },
+                registrant: "test-member".into(),
                 receipts: Default::default(),
                 consensus: state::research::Consensus::Unverified,
                 resolution: None,

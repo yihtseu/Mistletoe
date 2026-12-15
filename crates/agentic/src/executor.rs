@@ -1,7 +1,4 @@
-use crate::{
-    EXECUTION_COMMIT_MARGIN_MS, EXECUTION_LEASE_MS, EXECUTION_TIMEOUT_MS, Error, MAX_REQUEST_BYTES,
-    Result, config, server::Runtime, wire,
-};
+use crate::{Error, MAX_REQUEST_BYTES, Result, config, server::Runtime, wire};
 use protocol::agentic::{Action, Receipt, Task, TaskId, TaskState};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -17,19 +14,27 @@ struct SavedExecution {
     receipt: Option<Receipt>,
 }
 struct Prepared {
+    timing: config::ToolExecution,
+    attempt: u64,
     url: reqwest::Url,
     bearer: Option<String>,
     request: Value,
 }
-fn window(expires_ms: u64) -> Result<()> {
-    if expires_ms.saturating_sub(journal::journal::now_ms()?)
-        < EXECUTION_TIMEOUT_MS + EXECUTION_COMMIT_MARGIN_MS
-    {
-        return Err(Error::protocol(
-            "execution lease cannot cover the external request",
-        ));
+impl Prepared {
+    fn window(&self, expires_ms: u64) -> Result<()> {
+        if !self
+            .timing
+            .covers_request(expires_ms.saturating_sub(journal::journal::now_ms()?))
+        {
+            return Err(Error::protocol(
+                "execution lease cannot cover the external request",
+            ));
+        }
+        Ok(())
     }
-    Ok(())
+}
+fn operation_id(task: &TaskId, attempt: u64) -> String {
+    format!("{}-{attempt}", task.0)
 }
 impl Runtime {
     pub(crate) async fn current_state(
@@ -87,7 +92,12 @@ impl Runtime {
         }
         Err(Error::Conflict)
     }
-    fn prepare(&self, task: &Task, state: &AgenticState) -> Result<Prepared> {
+    fn prepare(
+        &self,
+        task: &Task,
+        state: &AgenticState,
+        caller: identity::PeerId,
+    ) -> Result<Prepared> {
         let registered = state.tools.get(&task.tool).ok_or(Error::NotFound)?;
         if !registered
             .definition
@@ -101,9 +111,10 @@ impl Runtime {
             .upstreams
             .get(&registered.definition.service)
             .ok_or_else(|| Error::protocol("tool service has no configured upstream"))?;
-        if !endpoint.tools.contains(&registered.definition.name) {
-            return Err(Error::protocol("upstream tool is not enabled on this node"));
-        }
+        let timing = *endpoint
+            .tools
+            .get(&registered.definition.name)
+            .ok_or_else(|| Error::protocol("upstream tool is not enabled on this node"))?;
         let url = config::endpoint(&endpoint.url)?;
         let bearer = endpoint
             .bearer_file
@@ -112,34 +123,52 @@ impl Runtime {
             .transpose()?;
         let arguments: Value =
             serde_json::from_str(&task.arguments_json).map_err(Error::protocol)?;
+        let attempt = if matches!(task.state, TaskState::Queued) {
+            task.attempt.checked_add(1).ok_or(Error::Capacity)?
+        } else {
+            task.attempt
+        };
+        let operation_id = operation_id(&task.id, attempt);
         let request = protocol::mcp_request(
-            json!(uuid::Uuid::new_v4().to_string()),
-            env!("CARGO_PKG_NAME"),
-            env!("CARGO_PKG_VERSION"),
+            json!(operation_id),
             "tools/call",
-            json!({"name":registered.definition.name,"arguments":arguments}),
+            json!({
+                "name": registered.definition.name,
+                "arguments": arguments,
+                "_meta": {
+                    "operation_id": operation_id,
+                    "task_id": task.id,
+                    "attempt": attempt,
+                    "caller": caller.to_string(),
+                    "actor": task.actor,
+                    "owner": task.owner
+                }
+            }),
         );
         if request.to_string().len() > MAX_REQUEST_BYTES {
             return Err(Error::Capacity);
         }
         Ok(Prepared {
+            timing,
+            attempt,
             url,
             bearer,
             request,
         })
     }
-    pub(crate) fn preflight(&self, task: &Task, state: &AgenticState) -> Result<()> {
-        match &task.state {
-            TaskState::Queued => {
-                self.prepare(task, state)?;
-                window(task.expires_ms)?;
-            }
+    fn preflight(
+        &self,
+        task: &Task,
+        state: &AgenticState,
+        caller: identity::PeerId,
+    ) -> Result<Option<Prepared>> {
+        let expires_ms = match &task.state {
+            TaskState::Queued => task.expires_ms,
             TaskState::Leased { lease } => {
                 if lease.executor != self.key.peer_id().to_string() {
                     return Err(Error::Denied);
                 }
-                self.prepare(task, state)?;
-                window(lease.expires_ms)?;
+                lease.expires_ms
             }
             TaskState::Running { lease } if lease.executor != self.key.peer_id().to_string() => {
                 return Err(Error::Denied);
@@ -147,11 +176,18 @@ impl Runtime {
             TaskState::AwaitingApproval => {
                 return Err(Error::protocol("task requires owner approval"));
             }
-            _ => {}
-        }
-        Ok(())
+            _ => return Ok(None),
+        };
+        let prepared = self.prepare(task, state, caller)?;
+        prepared.window(expires_ms)?;
+        Ok(Some(prepared))
     }
-    pub(crate) fn admit_execution(&self, task: &Task, state: &AgenticState) -> Result<()> {
+    pub(crate) fn admit_execution(
+        &self,
+        task: &Task,
+        state: &AgenticState,
+        caller: identity::PeerId,
+    ) -> Result<()> {
         if let TaskState::Leased { lease } = &task.state {
             return if journal::journal::now_ms()? >= lease.expires_ms
                 || lease.executor == self.key.peer_id().to_string()
@@ -161,12 +197,12 @@ impl Runtime {
                 Err(Error::Denied)
             };
         }
-        self.preflight(task, state)
+        self.preflight(task, state, caller).map(|_| ())
     }
     fn saved(&self, task: &Task) -> Result<Option<SavedExecution>> {
         let path = self
             .outbox
-            .join(format!("{}-{}.json", task.id.0, task.attempt));
+            .join(format!("{}.json", operation_id(&task.id, task.attempt)));
         if !path.exists() {
             return Ok(None);
         }
@@ -187,14 +223,15 @@ impl Runtime {
         } else {
             None
         };
-        Ok(json!({"task":task,"saved_receipt":receipt}))
+        let operation = (task.attempt > 0).then(|| operation_id(id, task.attempt));
+        Ok(json!({"task":task,"operation_id":operation,"saved_receipt":receipt}))
     }
-    pub async fn execute(&self, id: TaskId) -> Result<()> {
+    pub(crate) async fn execute(&self, id: TaskId, caller: identity::PeerId) -> Result<()> {
         let _guard = self.execution.lock().await;
         self.commit(Action::Tick).await?;
         let mut state = self.current_state(self.key.peer_id()).await?;
         let task = state.domain.agentic.tasks.get(&id).ok_or(Error::NotFound)?;
-        self.preflight(task, &state.domain.agentic)?;
+        let prepared = self.preflight(task, &state.domain.agentic, caller)?;
         if matches!(task.state, TaskState::Running { .. }) {
             if let Some(receipt) = self.saved(task)?.and_then(|saved| saved.receipt) {
                 return self
@@ -213,16 +250,12 @@ impl Runtime {
                 })
                 .await;
         }
-        if !matches!(task.state, TaskState::Queued | TaskState::Leased { .. }) {
+        let Some(prepared) = prepared else {
             return Ok(());
-        }
-        let prepared = self.prepare(task, &state.domain.agentic)?;
-        let attempt = if matches!(task.state, TaskState::Queued) {
-            task.attempt.checked_add(1).ok_or(Error::Capacity)?
-        } else {
-            task.attempt
         };
-        let path = self.outbox.join(format!("{}-{attempt}.json", id.0));
+        let attempt = prepared.attempt;
+        let operation = operation_id(&id, attempt);
+        let path = self.outbox.join(format!("{operation}.json"));
         // Prepare durable local storage before acquiring a new chain lease.
         config::atomic_json(
             &path,
@@ -235,7 +268,7 @@ impl Runtime {
         if matches!(task.state, TaskState::Queued) {
             self.commit(Action::Claim {
                 task: id.clone(),
-                lease_ms: EXECUTION_LEASE_MS,
+                lease_ms: prepared.timing.lease_ms,
             })
             .await?;
         }
@@ -249,13 +282,13 @@ impl Runtime {
             }
             _ => return Err(Error::Denied),
         };
-        window(lease.expires_ms)?;
+        prepared.window(lease.expires_ms)?;
         self.commit(Action::Start {
             task: id.clone(),
             attempt,
         })
         .await?;
-        if let Err(error) = window(lease.expires_ms) {
+        if let Err(error) = prepared.window(lease.expires_ms) {
             self.commit(Action::Uncertain {
                 task: id,
                 attempt,
@@ -268,6 +301,8 @@ impl Runtime {
             let mut call = self
                 .http
                 .post(prepared.url)
+                .timeout(std::time::Duration::from_millis(prepared.timing.timeout_ms))
+                .header("Idempotency-Key", operation)
                 .header("Accept", "application/json, text/event-stream")
                 .header("MCP-Protocol-Version", protocol::MCP_PROTOCOL_VERSION)
                 .header("Mcp-Method", "tools/call")

@@ -16,7 +16,7 @@ fn genesis_namespace_is_covered_by_digest_and_is_the_only_identity_pin() {
         founders: vec![protocol::TrustFounder {
             member: "chair".into(),
             club: "club".into(),
-            public_key: root.public_key().encode_protobuf(),
+            public_key: root.public_key().to_bytes(),
         }],
         quorum: 1,
     };
@@ -124,7 +124,7 @@ fn wire_upgrade_preserves_all_three_signed_payloads() {
     let request = mcp::canonical_request("ping", None);
     let claims = McpClaims {
         signer: key.peer_id().to_string(),
-        public_key: Base::Base64Pad.encode(key.public_key().encode_protobuf()),
+        public_key: Base::Base64Pad.encode(key.public_key().to_bytes()),
         aud: McpAudience {
             gateway: "relay".into(),
             peer: "host".into(),
@@ -272,7 +272,7 @@ fn custom_namespace_envelopes_reject_cross_namespace_before_consuming_nonce() {
     let request = mcp::canonical_request("ping", None);
     let claims = McpClaims {
         signer: key.peer_id().to_string(),
-        public_key: Base::Base64Pad.encode(key.public_key().encode_protobuf()),
+        public_key: Base::Base64Pad.encode(key.public_key().to_bytes()),
         aud: McpAudience {
             gateway: "relay".into(),
             peer: "host".into(),
@@ -357,7 +357,7 @@ async fn custom_namespace_nodes_discover_only_their_own_services()
         })
         .await?;
         let services = client.list_services(host.peer_id()).await?;
-        assert_eq!(services[0].protocol, "acme/federated-ops/2");
+        assert_eq!(services[0].protocol, "acme/mistletoe-ops/2");
         assert!(client.discover(id).await?.contains(&host.peer_id()));
         assert!(
             client

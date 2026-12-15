@@ -1,5 +1,5 @@
 [package]
-name = "gateway"
+name = "mistletoe-gateway"
 version.workspace = true
 edition.workspace = true
 description = "Server-local AI provider execution for federated applications."
