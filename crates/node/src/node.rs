@@ -13,7 +13,7 @@ use libp2p::{
 use tokio::{
     sync::{OwnedSemaphorePermit, RwLock, Semaphore, mpsc, oneshot, watch},
     task::{JoinHandle, JoinSet},
-    time::timeout,
+    time::{Instant, timeout, timeout_at},
 };
 
 use crate::{AccessPolicy, Error, Identity, Result, Service, ServiceId, protocol::*};
@@ -21,6 +21,8 @@ use crate::{RoutingPolicy, routing::Routed};
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 const COMMAND_CAPACITY: usize = 64;
+const DISCOVERY_CONCURRENCY: usize = 8;
+const DISCONNECTED_IDENTITY_CAPACITY: usize = 1024;
 
 const BIND_KIND_PROOF: u8 = 0;
 const BIND_KIND_LOOKUP: u8 = 1;
@@ -96,7 +98,19 @@ fn split_circuit_address(address: &Multiaddr) -> Option<(Multiaddr, PeerId, Opti
 struct PeerBindings {
     transport_to_identity: HashMap<PeerId, PeerId>,
     identity_to_transport: HashMap<PeerId, PeerId>,
-    known_identities: HashMap<PeerId, PeerId>,
+    disconnected: hashlink::LinkedHashMap<PeerId, PeerId>,
+}
+
+impl PeerBindings {
+    fn verified_peers<'a>(&self, transports: impl Iterator<Item = &'a PeerId>) -> Vec<PeerId> {
+        let mut peers: Vec<_> = transports
+            .filter_map(|transport| self.transport_to_identity.get(transport).copied())
+            .filter(|identity| self.identity_to_transport.contains_key(identity))
+            .collect();
+        peers.sort_unstable();
+        peers.dedup();
+        peers
+    }
 }
 
 struct SharedBindings {
@@ -122,16 +136,20 @@ impl SharedBindings {
             map.identity_to_transport.remove(&old_identity);
         }
         map.identity_to_transport.insert(identity, transport);
-        map.known_identities.insert(transport, identity);
+        map.disconnected.remove(&transport);
         self.changed.send_modify(|n| *n = n.wrapping_add(1));
     }
 
     async fn remove_transport(&self, transport: PeerId) {
         let mut map = self.map.write().await;
-        if let Some(identity) = map.transport_to_identity.remove(&transport)
-            && map.identity_to_transport.get(&identity) == Some(&transport)
-        {
-            map.identity_to_transport.remove(&identity);
+        if let Some(identity) = map.transport_to_identity.remove(&transport) {
+            if map.identity_to_transport.get(&identity) == Some(&transport) {
+                map.identity_to_transport.remove(&identity);
+            }
+            map.disconnected.insert(transport, identity);
+            if map.disconnected.len() > DISCONNECTED_IDENTITY_CAPACITY {
+                map.disconnected.pop_front();
+            }
         }
         self.changed.send_modify(|n| *n = n.wrapping_add(1));
     }
@@ -146,11 +164,10 @@ impl SharedBindings {
     }
 
     async fn known_identity_for(&self, transport: PeerId) -> Option<PeerId> {
-        self.map
-            .read()
-            .await
-            .known_identities
+        let map = self.map.read().await;
+        map.transport_to_identity
             .get(&transport)
+            .or_else(|| map.disconnected.get(&transport))
             .copied()
     }
 
@@ -1074,44 +1091,47 @@ impl Node {
         let _ = self.commands.send(Command::Withdraw(service)).await;
     }
 
-    async fn resolve_discovered(&self, providers: Vec<PeerId>) -> Vec<PeerId> {
-        let mut resolved = Vec::with_capacity(providers.len());
-        for provider in providers {
-            if provider == self.local_transport || provider == self.peer {
-                resolved.push(self.peer);
-                continue;
-            }
-            if let Some(identity) = self.bindings.identity_for(provider).await {
-                resolved.push(identity);
-                continue;
-            }
-            if self.dial_peer(provider).await.is_ok()
-                && let Some(identity) = self.bindings.identity_for(provider).await
-            {
-                resolved.push(identity);
-            }
+    async fn discover_key(&self, key: kad::RecordKey) -> Result<Vec<PeerId>> {
+        let deadline = Instant::now() + REQUEST_TIMEOUT;
+        let providers = timeout_at(deadline, async {
+            let (tx, rx) = oneshot::channel();
+            self.commands
+                .send(Command::Discover(key, tx))
+                .await
+                .map_err(|_| Error::Stopped)?;
+            rx.await.map_err(|_| Error::Stopped)?
+        })
+        .await
+        .map_err(|_| Error::Timeout)??;
+        let local = |peer: &PeerId| *peer == self.local_transport || *peer == self.peer;
+        let dials = futures::stream::iter(providers.iter().copied()).for_each_concurrent(
+            DISCOVERY_CONCURRENCY,
+            |provider| async move {
+                if !local(&provider) && self.bindings.identity_for(provider).await.is_none() {
+                    let _ = self.dial_peer(provider).await;
+                }
+            },
+        );
+        let _ = timeout_at(deadline, dials).await;
+        let mut resolved = self
+            .bindings
+            .map
+            .read()
+            .await
+            .verified_peers(providers.iter());
+        if providers.iter().any(local)
+            && let Err(index) = resolved.binary_search(&self.peer)
+        {
+            resolved.insert(index, self.peer);
         }
-        resolved.sort();
-        resolved.dedup();
-        resolved
+        Ok(resolved)
     }
 
     /// DHT provider claims are hints. Confirm the authenticated host directory and
     /// service authorization before using a returned peer; discovery grants no authority.
     pub async fn discover(&self, service: ServiceId) -> Result<Vec<PeerId>> {
-        let (tx, rx) = oneshot::channel();
-        self.commands
-            .send(Command::Discover(
-                provider_key(&self.namespace, service),
-                tx,
-            ))
+        self.discover_key(provider_key(&self.namespace, service))
             .await
-            .map_err(|_| Error::Stopped)?;
-        let providers = timeout(REQUEST_TIMEOUT, rx)
-            .await
-            .map_err(|_| Error::Timeout)?
-            .map_err(|_| Error::Stopped)??;
-        Ok(self.resolve_discovered(providers).await)
     }
 
     /// LAN peers announced over mDNS. Hints only; authorization is checked on use.
@@ -1154,19 +1174,8 @@ impl Node {
         if protocol::validate_identifier(&protocol).is_err() || !protocol.is_ascii() {
             return Err(Error::Protocol("invalid discovery protocol".into()));
         }
-        let (tx, rx) = oneshot::channel();
-        self.commands
-            .send(Command::Discover(
-                protocol_key(&self.namespace, &protocol),
-                tx,
-            ))
+        self.discover_key(protocol_key(&self.namespace, &protocol))
             .await
-            .map_err(|_| Error::Stopped)?;
-        let providers = timeout(REQUEST_TIMEOUT, rx)
-            .await
-            .map_err(|_| Error::Timeout)?
-            .map_err(|_| Error::Stopped)??;
-        Ok(self.resolve_discovered(providers).await)
     }
 
     pub async fn dial(&self, address: Multiaddr) -> Result<()> {
@@ -1789,10 +1798,8 @@ impl NodeRuntime {
                         queries.insert(query,(response,HashSet::new()));
                     }
                     Some(Command::Peers(response)) => {
-                        let mut out = Vec::new();
-                        for peer in lan_peers.keys().filter(|p| compatible_peers.contains(*p)) {
-                            out.push(bindings.identity_for(*peer).await.unwrap_or(*peer));
-                        }
+                        let peers = lan_peers.keys().filter(|p| compatible_peers.contains(*p));
+                        let out = bindings.map.read().await.verified_peers(peers);
                         let _ = response.send(out);
                     }
                     Some(Command::PeerAddresses(peer, response)) => {
@@ -2421,6 +2428,33 @@ impl futures::AsyncWrite for SessionStream {
     ) -> std::task::Poll<std::io::Result<()>> {
         std::pin::Pin::new(std::task::ready!(self.checked(cx))?).poll_close(cx)
     }
+}
+
+#[tokio::test]
+async fn peer_listing_tracks_live_bindings_across_disconnected_cache_eviction() {
+    let bindings = SharedBindings::new();
+    let active = PeerId::random();
+    let identity = PeerId::random();
+    let departed = PeerId::random();
+    let previous = PeerId::random();
+    let candidates = [active, departed, PeerId::random()];
+    bindings.insert(active, identity).await;
+    bindings.insert(departed, previous).await;
+    bindings.remove_transport(departed).await;
+    assert_eq!(bindings.known_identity_for(departed).await, Some(previous));
+    assert_eq!(
+        bindings.map.read().await.verified_peers(candidates.iter()),
+        vec![identity]
+    );
+
+    for _ in 0..DISCONNECTED_IDENTITY_CAPACITY {
+        let transport = PeerId::random();
+        bindings.insert(transport, previous).await;
+        bindings.remove_transport(transport).await;
+    }
+    assert_eq!(bindings.known_identity_for(departed).await, None);
+    assert_eq!(bindings.transport_for(identity).await, Some(active));
+    assert_eq!(bindings.known_identity_for(active).await, Some(identity));
 }
 
 #[cfg(test)]

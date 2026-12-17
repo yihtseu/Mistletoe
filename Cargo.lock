@@ -2569,6 +2569,7 @@ name = "mistletoe-node"
 version = "0.2.0"
 dependencies = [
  "futures",
+ "hashlink",
  "ipnet",
  "libp2p",
  "libp2p-stream",

@@ -22,6 +22,7 @@ libp2p = { workspace = true, features = ["tokio", "tcp", "quic", "noise", "yamux
 libp2p-stream = { workspace = true }
 uuid = { workspace = true, features = ["v4"] }
 futures = { workspace = true }
+hashlink.workspace = true
 tracing = { workspace = true }
 
 [lints.rust]
