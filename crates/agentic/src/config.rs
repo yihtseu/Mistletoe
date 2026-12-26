@@ -107,7 +107,18 @@ impl ToolExecution {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct JoinVoter {
+    pub id: u64,
+    pub seeds: BTreeMap<u64, state::governance::ConsensusPeer>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct NodeConfig {
+    #[serde(default)]
+    pub join_voter: Option<JoinVoter>,
+    #[serde(default)]
+    pub resources: crate::resources::Policy,
     pub manifest: Manifest,
     pub key_file: PathBuf,
     pub data_dir: PathBuf,
@@ -118,6 +129,8 @@ pub struct NodeConfig {
     pub upstreams: BTreeMap<String, Upstream>,
     #[serde(default = "default_identity_lease_ms")]
     pub identity_lease_ms: u64,
+    #[serde(default)]
+    pub identity_quorum_renewal: bool,
     #[serde(default = "default_replay_member_capacity")]
     pub replay_member_capacity: usize,
 }
@@ -127,6 +140,29 @@ pub fn default_replay_member_capacity() -> usize {
 pub fn default_identity_lease_ms() -> u64 {
     federation::DEFAULT_MAX_STALENESS.as_secs() * 1000
 }
+pub(crate) fn validate_upstreams(upstreams: &BTreeMap<String, Upstream>) -> Result<()> {
+    for upstream in upstreams.values() {
+        endpoint(&upstream.url)?;
+        if upstream.tools.is_empty() {
+            return Err(Error::Denied);
+        }
+        for (name, tool) in &upstream.tools {
+            if tool.timeout_ms == 0
+                || tool.lease_ms > protocol::agentic::MAX_LEASE_MS
+                || !tool.covers_request(tool.lease_ms)
+            {
+                return Err(Error::protocol(format!(
+                    "invalid timeout or lease for tool {name}"
+                )));
+            }
+        }
+        if let Some(path) = &upstream.bearer_file {
+            secret(path)?;
+        }
+    }
+    Ok(())
+}
+
 impl NodeConfig {
     pub fn federation(&self, key: Identity) -> Result<Config<Domains>> {
         self.manifest.trust()?;
@@ -138,25 +174,7 @@ impl NodeConfig {
         if !self.listen.ip().is_loopback() || self.p2p_listen.is_empty() {
             return Err(Error::Denied);
         }
-        for upstream in self.upstreams.values() {
-            endpoint(&upstream.url)?;
-            if upstream.tools.is_empty() {
-                return Err(Error::Denied);
-            }
-            for (name, tool) in &upstream.tools {
-                if tool.timeout_ms == 0
-                    || tool.lease_ms > protocol::agentic::MAX_LEASE_MS
-                    || !tool.covers_request(tool.lease_ms)
-                {
-                    return Err(Error::protocol(format!(
-                        "invalid timeout or lease for tool {name}"
-                    )));
-                }
-            }
-            if let Some(path) = &upstream.bearer_file {
-                secret(path)?;
-            }
-        }
+        validate_upstreams(&self.upstreams)?;
         let mut config = Config::new(
             key,
             self.manifest.genesis.clone(),
@@ -185,6 +203,10 @@ pub struct BridgeConfig {
     pub key_file: PathBuf,
     pub endpoint: String,
     pub node_peer: String,
+    /// A reviewed current roster replaces the initial endpoint allowlist only.
+    /// Application and identity pins always derive from the original manifest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned_voters: Option<BTreeMap<u64, state::governance::ConsensusPeer>>,
 }
 
 pub fn endpoint(value: &str) -> Result<reqwest::Url> {
@@ -246,12 +268,26 @@ pub fn private_dir(path: &Path) -> Result<()> {
     Ok(())
 }
 pub fn atomic_json(path: &Path, value: &impl Serialize) -> Result<()> {
-    let parent = path.parent().ok_or(Error::Denied)?;
+    write_json(path, value, true)
+}
+/// Write a new private file without replacing an existing key or configuration.
+pub fn create_json(path: &Path, value: &impl Serialize) -> Result<()> {
+    write_json(path, value, false)
+}
+fn write_json(path: &Path, value: &impl Serialize, replace: bool) -> Result<()> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
     let mut file = tempfile::NamedTempFile::new_in(parent)?;
     serde_json::to_writer(&mut file, value).map_err(Error::protocol)?;
     file.flush()?;
     file.as_file().sync_all()?;
-    file.persist(path).map_err(Error::protocol)?;
+    if replace {
+        file.persist(path).map_err(Error::protocol)?;
+    } else {
+        file.persist_noclobber(path).map_err(Error::protocol)?;
+    }
     fs::File::open(parent)?.sync_all()?;
     Ok(())
 }

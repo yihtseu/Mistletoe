@@ -43,17 +43,56 @@ pub async fn request(node: &Node, peer: PeerId, request: TrustRequest) -> Result
     .await
     .map_err(|_| Error::Timeout)?
 }
+/// Ask the authenticated peer to serve the exact local head. A Genesis
+/// discovery response is insufficient because it is available while stale.
+/// Reject a known fork or a newer checkpoint even if other peers agree.
+pub async fn confirms_head(
+    node: &Node,
+    peer: PeerId,
+    checkpoint: &protocol::TrustCheckpoint,
+) -> Result<bool> {
+    let reply = request(
+        node,
+        peer,
+        TrustRequest::Read {
+            checkpoint: checkpoint.clone(),
+        },
+    )
+    .await?;
+    if reply.checkpoint.genesis != checkpoint.genesis
+        || (reply.checkpoint.sequence >= checkpoint.sequence && reply.checkpoint != *checkpoint)
+    {
+        return Err(Error::Conflict);
+    }
+    Ok(reply.error.is_none()
+        && reply.genesis.is_none()
+        && reply.records.is_empty()
+        && reply.checkpoint == *checkpoint)
+}
 /// An authenticated peer supplies availability/currentness, while genesis and every action are verified locally.
 pub async fn synchronize(node: &Node, peer: PeerId, log: &Mutex<TrustLog>) -> Result<()> {
-    let result = synchronize_inner(node, peer, log).await;
+    let result = synchronize_inner(node, peer, log, false).await;
     if result.is_err() {
         log.lock().await.mark_stale();
     }
     result
 }
-async fn synchronize_inner(node: &Node, peer: PeerId, log: &Mutex<TrustLog>) -> Result<()> {
+/// Opportunistic replication from another voter. An unreachable or lagging peer
+/// cannot invalidate the local lease, and equal heads cannot renew each other.
+/// As with explicit synchronization, a partial update leaves the view stale.
+pub async fn catch_up(node: &Node, peer: PeerId, log: &Mutex<TrustLog>) -> Result<()> {
+    synchronize_inner(node, peer, log, true).await
+}
+async fn synchronize_inner(
+    node: &Node,
+    peer: PeerId,
+    log: &Mutex<TrustLog>,
+    only_new: bool,
+) -> Result<()> {
+    let mut observed: Option<protocol::TrustCheckpoint> = None;
     loop {
         let checkpoint = log.lock().await.state().checkpoint().clone();
+        let started = std::time::Instant::now();
         let response = request(
             node,
             peer,
@@ -64,10 +103,21 @@ async fn synchronize_inner(node: &Node, peer: PeerId, log: &Mutex<TrustLog>) -> 
         .await?;
         if response.error.is_some()
             || response.checkpoint.genesis != checkpoint.genesis
-            || response.checkpoint.sequence < checkpoint.sequence
             || response.records.len() > MAX_TRUST_PAGE
+            || checkpoint
+                .sequence
+                .checked_add(response.records.len() as u64)
+                .is_none_or(|end| end > response.checkpoint.sequence)
+            || observed.as_ref().is_some_and(|prior| {
+                response.checkpoint.sequence < prior.sequence
+                    || (response.checkpoint.sequence == prior.sequence
+                        && &response.checkpoint != prior)
+            })
         {
             return Err(Error::Denied);
+        }
+        if only_new && observed.is_none() && response.checkpoint == checkpoint {
+            return Ok(());
         }
         let mut log = log.lock().await;
         if log.state().checkpoint() != &checkpoint {
@@ -86,13 +136,12 @@ async fn synchronize_inner(node: &Node, peer: PeerId, log: &Mutex<TrustLog>) -> 
             if verified != &response.checkpoint {
                 return Err(Error::Denied);
             }
-            return log.mark_current();
+            return log.mark_current_at(started);
         }
-        if verified.sequence <= checkpoint.sequence
-            || verified.sequence > response.checkpoint.sequence
-        {
+        if verified.sequence <= checkpoint.sequence {
             return Err(Error::Denied);
         }
+        observed = Some(response.checkpoint);
     }
 }
 pub async fn serve(node: &Node, log: Arc<Mutex<TrustLog>>, writable: bool) -> Result<()> {

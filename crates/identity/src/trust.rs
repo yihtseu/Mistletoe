@@ -4,7 +4,10 @@ use protocol::{MAX_TRUST_RECORD, Namespace, digest};
 pub use protocol::{
     TrustAction, TrustCheckpoint, TrustFounder, TrustGenesis, TrustRecord, TrustSignature,
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 pub mod builder;
 pub use builder::{GenesisBuilder, RecordBuilder};
 
@@ -65,6 +68,12 @@ pub struct Succession {
 pub struct TrustState {
     namespace: Namespace,
     checkpoint: TrustCheckpoint,
+    // Genesis provisions its own bounded roster. Reserve the entire fact
+    // budget for subsequent enrollments, even if several chairs share a member.
+    #[serde(skip)]
+    founding_members: usize,
+    #[serde(skip)]
+    founding_memberships: usize,
     members: BTreeMap<String, BTreeSet<String>>,
     devices: BTreeMap<String, String>,
     revoked_devices: BTreeSet<String>,
@@ -78,7 +87,13 @@ pub struct TrustState {
     verifiers: BTreeMap<String, Verifier>,
     services: BTreeMap<String, Service>,
     permissions: BTreeMap<String, Permission>,
+    // The same right may have several independent grants. Keep their IDs
+    // in the final key position so revoking one preserves the others.
+    #[serde(skip)]
+    active_grants: BTreeSet<(String, String, String, String)>,
 }
+type Change<'a> = Box<dyn FnOnce(&mut TrustState) + 'a>;
+
 impl TrustState {
     pub fn new(genesis: &TrustGenesis, pinned: &str) -> Result<Self> {
         Self::new_with_namespace(genesis, pinned, genesis.namespace.clone())
@@ -109,6 +124,8 @@ impl TrustState {
                 sequence: 0,
                 head: hash,
             },
+            founding_members: 0,
+            founding_memberships: 0,
             members: BTreeMap::new(),
             devices: BTreeMap::new(),
             revoked_devices: BTreeSet::new(),
@@ -122,6 +139,7 @@ impl TrustState {
             verifiers: BTreeMap::new(),
             services: BTreeMap::new(),
             permissions: BTreeMap::new(),
+            active_grants: BTreeSet::new(),
         };
         for founder in &genesis.founders {
             identifier(&founder.member)?;
@@ -134,12 +152,15 @@ impl TrustState {
             {
                 return Err(Error::Denied);
             }
-            state.bind(&founder.member, &device)?;
+            state.check_binding(&founder.member, &device)?;
+            state.bind(&founder.member, &device);
             state
                 .memberships
                 .insert((founder.member.clone(), founder.club.clone()));
         }
         validate_chairs(&state.chairs, state.quorum)?;
+        state.founding_members = state.members.len();
+        state.founding_memberships = state.memberships.len();
         Ok(state)
     }
     pub fn namespace(&self) -> &Namespace {
@@ -161,12 +182,14 @@ impl TrustState {
     pub fn is_member(&self, member: &str, club: &str) -> bool {
         self.memberships.contains(&(member.into(), club.into()))
     }
-    pub fn clubs(&self, member: &str) -> BTreeSet<String> {
+    fn member_clubs<'a>(&'a self, member: &'a str) -> impl Iterator<Item = &'a String> {
         self.memberships
-            .iter()
-            .filter(|(m, _)| m == member)
-            .map(|(_, c)| c.clone())
-            .collect()
+            .range((member.to_owned(), String::new())..)
+            .take_while(move |(m, _)| m == member)
+            .map(|(_, club)| club)
+    }
+    pub fn clubs(&self, member: &str) -> BTreeSet<String> {
+        self.member_clubs(member).cloned().collect()
     }
     /// Consumer-defined attributes currently bound to a member.
     pub fn attributes(&self, member: &str) -> BTreeMap<String, String> {
@@ -181,6 +204,12 @@ impl TrustState {
     pub fn chairs(&self) -> &BTreeMap<String, String> {
         &self.chairs
     }
+    pub fn quorum(&self) -> usize {
+        self.quorum
+    }
+    pub fn succession(&self, id: &str) -> Option<&Succession> {
+        self.successions.get(id)
+    }
     pub fn permits(&self, device: &str, audience: &str, service: &str, permission: &str) -> bool {
         let Some(member) = self.member_for_device(device) else {
             return false;
@@ -188,12 +217,18 @@ impl TrustState {
         self.services
             .get(service)
             .is_some_and(|s| s.audience == audience)
-            && self.permissions.values().any(|p| {
-                !p.revoked
-                    && p.member == member
-                    && p.service == service
-                    && p.permission == permission
-            })
+            && self
+                .active_grants
+                .range(
+                    (
+                        member.into(),
+                        service.into(),
+                        permission.into(),
+                        String::new(),
+                    )..,
+                )
+                .next()
+                .is_some_and(|(m, s, p, _)| m == member && s == service && p == permission)
     }
     pub fn draft(&self, action: TrustAction) -> TrustRecord {
         TrustRecord {
@@ -206,7 +241,41 @@ impl TrustState {
         }
     }
     pub fn apply(&mut self, record: &TrustRecord) -> Result<()> {
-        if json(record)?.len() > MAX_TRUST_RECORD
+        self.apply_with(record, |_, _| Ok(()))
+    }
+
+    /// Validate before the durability barrier. A failed write leaves the state untouched.
+    pub fn apply_with(
+        &mut self,
+        record: &TrustRecord,
+        persist: impl FnOnce(&[u8], &TrustCheckpoint) -> Result<()>,
+    ) -> Result<()> {
+        let change = self.prepare_record(record, persist)?;
+        change(self);
+        Ok(())
+    }
+
+    /// Finish verification and persistence before acquiring the publication
+    /// lock. The returned operation can only update this exact borrowed head.
+    pub fn stage_shared<'a>(
+        state: &'a mut Arc<Self>,
+        record: &'a TrustRecord,
+        persist: impl FnOnce(&[u8], &TrustCheckpoint) -> Result<()>,
+    ) -> Result<impl FnOnce() -> Arc<Self> + 'a> {
+        let change = state.prepare_record(record, persist)?;
+        Ok(move || {
+            change(Arc::make_mut(state));
+            state.clone()
+        })
+    }
+
+    fn prepare_record<'a>(
+        &self,
+        record: &'a TrustRecord,
+        persist: impl FnOnce(&[u8], &TrustCheckpoint) -> Result<()>,
+    ) -> Result<Change<'a>> {
+        let encoded = json(record)?;
+        if encoded.len() > MAX_TRUST_RECORD
             || record.federation != self.namespace.organization
             || record.genesis != self.checkpoint.genesis
             || record.previous != self.checkpoint.head
@@ -214,15 +283,20 @@ impl TrustState {
         {
             return Err(Error::Denied);
         }
-        let signers = verify_signatures_with_namespace(record, &self.namespace)?;
-        let mut next = self.clone();
-        next.transition(&record.action, &signers)?;
-        next.checkpoint.sequence = record.sequence;
-        next.checkpoint.head = digest(&json(record)?);
-        *self = next;
-        Ok(())
+        let signers = verify_signatures(record, &self.namespace)?;
+        let change = self.prepare(&record.action, &signers)?;
+        let checkpoint = TrustCheckpoint {
+            genesis: self.checkpoint.genesis.clone(),
+            sequence: record.sequence,
+            head: digest(&encoded),
+        };
+        persist(&encoded, &checkpoint)?;
+        Ok(Box::new(move |state| {
+            change(state);
+            state.checkpoint = checkpoint;
+        }))
     }
-    fn bind(&mut self, member: &str, device: &str) -> Result<()> {
+    fn check_binding(&self, member: &str, device: &str) -> Result<()> {
         identifier(member)?;
         device.parse::<PeerId>().map_err(|_| Error::Denied)?;
         if self.revoked_devices.contains(device)
@@ -230,16 +304,21 @@ impl TrustState {
         {
             return Err(Error::Denied);
         }
-        if self.members.len() >= MAX_FACTS && !self.members.contains_key(member) {
+        if let Some(devices) = self.members.get(member) {
+            if devices.len() >= MAX_DEVICES && !devices.contains(device) {
+                return Err(Error::Capacity);
+            }
+        } else if self.members.len() >= MAX_FACTS + self.founding_members {
             return Err(Error::Capacity);
         }
-        let devices = self.members.entry(member.into()).or_default();
-        if devices.len() >= MAX_DEVICES && !devices.contains(device) {
-            return Err(Error::Capacity);
-        }
-        devices.insert(device.into());
-        self.devices.insert(device.into(), member.into());
         Ok(())
+    }
+    fn bind(&mut self, member: &str, device: &str) {
+        self.members
+            .entry(member.into())
+            .or_default()
+            .insert(device.into());
+        self.devices.insert(device.into(), member.into());
     }
     fn signed_member(&self, member: &str, signers: &BTreeSet<String>) -> bool {
         signers
@@ -264,7 +343,13 @@ impl TrustState {
         // A club chair must not seize a global identity and inherit permissions granted by other clubs.
         self.majority(signers)
     }
-    fn transition(&mut self, action: &TrustAction, signers: &BTreeSet<String>) -> Result<()> {
+    // Enrollment touches only a few entries. Prepare those changes without copying the
+    // full federation. Less frequent governance actions still stage an isolated copy.
+    fn prepare<'a>(
+        &self,
+        action: &'a TrustAction,
+        signers: &BTreeSet<String>,
+    ) -> Result<Change<'a>> {
         // Revoked keys cannot participate even as an extra signature.
         if signers.iter().any(|d| self.revoked_devices.contains(d)) {
             return Err(Error::Denied);
@@ -303,49 +388,125 @@ impl TrustState {
                     if self.members.contains_key(member) && !self.signed_member(member, signers) {
                         return Err(Error::Denied);
                     }
-                    self.bind(member, device)?;
+                    self.check_binding(member, device)?;
                 } else if !self.members.contains_key(member) {
                     return Err(Error::Denied);
                 }
-                if self.memberships.len() >= MAX_FACTS {
+                if self.memberships.len() >= MAX_FACTS + self.founding_memberships
+                    && !self.memberships.contains(&membership)
+                {
                     return Err(Error::Capacity);
                 }
-                self.memberships.insert(membership.clone());
-                self.revoked_memberships.remove(&membership);
+                Ok(Box::new(move |state| {
+                    if let Some(device) = device {
+                        state.bind(member, device);
+                    }
+                    state.revoked_memberships.remove(&membership);
+                    state.memberships.insert(membership);
+                }))
+            }
+            TrustAction::GrantPermission {
+                id,
+                member,
+                service,
+                permission,
+            } => {
+                identifier(id)?;
+                identifier(permission)?;
+                let s = self.services.get(service).ok_or(Error::NotFound)?;
+                if !self.chair(&s.club, signers)
+                    || !self.members.contains_key(member)
+                    || self.permissions.contains_key(id)
+                {
+                    return Err(Error::Denied);
+                }
+                if self.permissions.len() >= MAX_FACTS {
+                    return Err(Error::Capacity);
+                }
+                Ok(Box::new(move |state| {
+                    state.active_grants.insert((
+                        member.clone(),
+                        service.clone(),
+                        permission.clone(),
+                        id.clone(),
+                    ));
+                    state.permissions.insert(
+                        id.clone(),
+                        Permission {
+                            member: member.clone(),
+                            service: service.clone(),
+                            permission: permission.clone(),
+                            revoked: false,
+                        },
+                    );
+                }))
+            }
+            TrustAction::RevokePermission { id } => {
+                let p = self.permissions.get(id).ok_or(Error::NotFound)?;
+                let service = self.services.get(&p.service).ok_or(Error::NotFound)?;
+                if !self.chair(&service.club, signers) {
+                    return Err(Error::Denied);
+                }
+                Ok(Box::new(move |state| state.revoke_permission(id)))
             }
             TrustAction::RevokeMembership { member, club } => {
                 if !self.chair(club, signers) {
                     return Err(Error::Denied);
                 }
                 let membership = (member.clone(), club.clone());
-                if !self.memberships.remove(&membership) {
+                if !self.memberships.contains(&membership) {
                     return if self.revoked_memberships.contains(&membership) {
-                        Ok(())
+                        Ok(Box::new(|_| {}))
                     } else {
                         Err(Error::Denied)
                     };
                 }
-                self.revoked_memberships.insert(membership);
-                let last_membership = !self.memberships.iter().any(|(m, _)| m == member);
-                if last_membership {
-                    // Losing the final membership revokes the identity's remaining access.
-                    if let Some(devices) = self.members.get_mut(member) {
-                        self.revoked_devices.extend(std::mem::take(devices));
+                let last = self.member_clubs(member).nth(1).is_none();
+                let grants: Vec<_> = self
+                    .active_grants
+                    .range((member.clone(), String::new(), String::new(), String::new())..)
+                    .take_while(|(m, _, _, _)| m == member)
+                    .filter(|(_, service, _, _)| {
+                        last || self.services.get(service).is_some_and(|s| s.club == *club)
+                    })
+                    .map(|(_, _, _, id)| id.clone())
+                    .collect();
+                Ok(Box::new(move |state| {
+                    state.memberships.remove(&membership);
+                    state.revoked_memberships.insert(membership);
+                    if last && let Some(devices) = state.members.get_mut(member) {
+                        state.revoked_devices.extend(std::mem::take(devices));
                     }
-                }
-                // Membership loss revokes this club's grants even while devices remain active.
-                for permission in self.permissions.values_mut() {
-                    if permission.member == *member
-                        && !permission.revoked
-                        && (last_membership
-                            || self
-                                .services
-                                .get(&permission.service)
-                                .is_some_and(|service| service.club == *club))
-                    {
-                        permission.revoked = true;
+                    for id in grants {
+                        state.revoke_permission(&id);
                     }
-                }
+                }))
+            }
+            _ => {
+                let mut next = self.clone();
+                next.transition(action, signers)?;
+                Ok(Box::new(move |state| *state = next))
+            }
+        }
+    }
+    fn revoke_permission(&mut self, id: &str) {
+        if let Some(grant) = self.permissions.get_mut(id) {
+            grant.revoked = true;
+            self.active_grants.remove(&(
+                grant.member.clone(),
+                grant.service.clone(),
+                grant.permission.clone(),
+                id.to_owned(),
+            ));
+        }
+    }
+    fn transition(&mut self, action: &TrustAction, signers: &BTreeSet<String>) -> Result<()> {
+        match action {
+            TrustAction::ConfirmMember { .. }
+            | TrustAction::GrantPermission { .. }
+            | TrustAction::RevokeMembership { .. }
+            | TrustAction::RevokePermission { .. } => {
+                return Err(Error::Denied);
             }
             TrustAction::BindAttribute {
                 member,
@@ -400,7 +561,8 @@ impl TrustState {
                 {
                     return Err(Error::Denied);
                 }
-                self.bind(member, device)?;
+                self.check_binding(member, device)?;
+                self.bind(member, device);
             }
             TrustAction::RevokeDevice { member, device } => {
                 if self.member_for_device(device) != Some(member)
@@ -557,40 +719,6 @@ impl TrustState {
                     },
                 );
             }
-            TrustAction::GrantPermission {
-                id,
-                member,
-                service,
-                permission,
-            } => {
-                identifier(id)?;
-                identifier(permission)?;
-                let s = self.services.get(service).ok_or(Error::NotFound)?;
-                if !self.chair(&s.club, signers)
-                    || !self.members.contains_key(member)
-                    || self.permissions.contains_key(id)
-                    || self.permissions.len() >= MAX_FACTS
-                {
-                    return Err(Error::Denied);
-                }
-                self.permissions.insert(
-                    id.clone(),
-                    Permission {
-                        member: member.clone(),
-                        service: service.clone(),
-                        permission: permission.clone(),
-                        revoked: false,
-                    },
-                );
-            }
-            TrustAction::RevokePermission { id } => {
-                let p = self.permissions.get(id).ok_or(Error::NotFound)?;
-                let s = self.services.get(&p.service).ok_or(Error::NotFound)?;
-                if !self.chair(&s.club, signers) {
-                    return Err(Error::Denied);
-                }
-                self.permissions.get_mut(id).ok_or(Error::NotFound)?.revoked = true;
-            }
         }
         Ok(())
     }
@@ -628,10 +756,13 @@ pub fn verify_signatures_with_namespace(
     record: &TrustRecord,
     namespace: &Namespace,
 ) -> Result<BTreeSet<String>> {
-    if record.signatures.is_empty()
-        || record.signatures.len() > MAX_CHAIRS + MAX_DEVICES
-        || json(record)?.len() > MAX_TRUST_RECORD
-    {
+    if json(record)?.len() > MAX_TRUST_RECORD {
+        return Err(Error::Denied);
+    }
+    verify_signatures(record, namespace)
+}
+fn verify_signatures(record: &TrustRecord, namespace: &Namespace) -> Result<BTreeSet<String>> {
+    if record.signatures.is_empty() || record.signatures.len() > MAX_CHAIRS + MAX_DEVICES {
         return Err(Error::Denied);
     }
     let bytes = signing_bytes(record, namespace)?;
@@ -650,4 +781,153 @@ pub fn verify_signatures_with_namespace(
         }
     }
     Ok(signers)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn permission_index_tracks_independent_grants_and_memberships() -> Result<()> {
+        let a = Identity::generate();
+        let b = Identity::generate();
+        let member = Identity::generate();
+        let device = member.peer_id().to_string();
+        let (genesis, pin) = GenesisBuilder::new(Namespace::new("lookup", 1)?, 2)
+            .founder(a.peer_id(), "alpha", a.public_key())
+            .founder(b.peer_id(), "beta", b.public_key())
+            .build()?;
+        let mut state = TrustState::new(&genesis, &pin)?;
+        let apply = |state: &mut TrustState, action, keys: &[&Identity]| -> Result<()> {
+            let mut record = RecordBuilder::new(state, action);
+            for key in keys {
+                record.sign(key)?;
+            }
+            state.apply(&record.build())
+        };
+        let confirm = |club: &str| TrustAction::ConfirmMember {
+            member: "member".into(),
+            club: club.into(),
+            device: Some(device.clone()),
+            evidence: "manual".into(),
+            verifier: None,
+        };
+        for (chair, club) in [(&a, "alpha"), (&b, "beta")] {
+            apply(&mut state, confirm(club), &[chair, &member])?;
+            apply(
+                &mut state,
+                TrustAction::RegisterService {
+                    audience: chair.peer_id().to_string(),
+                    service: club.into(),
+                    club: club.into(),
+                },
+                &[chair],
+            )?;
+            for suffix in ["one", "two"] {
+                apply(
+                    &mut state,
+                    TrustAction::GrantPermission {
+                        id: format!("{club}-{suffix}"),
+                        member: "member".into(),
+                        service: club.into(),
+                        permission: "read".into(),
+                    },
+                    &[chair],
+                )?;
+            }
+        }
+        let allowed = |state: &TrustState, chair: &Identity, club: &str| {
+            state.permits(&device, &chair.peer_id().to_string(), club, "read")
+        };
+        assert_eq!(
+            state.clubs("member"),
+            BTreeSet::from(["alpha".into(), "beta".into()])
+        );
+        assert!(state.clubs("mem").is_empty());
+        assert!(!allowed(&state, &a, "beta"));
+        for _ in 0..2 {
+            apply(
+                &mut state,
+                TrustAction::RevokePermission {
+                    id: "alpha-one".into(),
+                },
+                &[&a],
+            )?;
+            assert!(allowed(&state, &a, "alpha"));
+        }
+        for (chair, club) in [(&a, "alpha"), (&b, "beta")] {
+            apply(
+                &mut state,
+                TrustAction::RevokeMembership {
+                    member: "member".into(),
+                    club: club.into(),
+                },
+                &[chair],
+            )?;
+            assert!(!allowed(&state, chair, club));
+            if club == "alpha" {
+                assert!(allowed(&state, &b, "beta"));
+                assert_eq!(state.clubs("member"), BTreeSet::from(["beta".into()]));
+                apply(&mut state, confirm("alpha"), &[&a, &member])?;
+                assert!(!allowed(&state, &a, "alpha"));
+                apply(
+                    &mut state,
+                    TrustAction::RevokeMembership {
+                        member: "member".into(),
+                        club: "alpha".into(),
+                    },
+                    &[&a],
+                )?;
+            }
+        }
+        assert!(state.clubs("member").is_empty());
+        assert!(state.member_for_device(&device).is_none());
+        assert!(state.active_grants.is_empty());
+        assert!(state.permissions.values().all(|p| p.revoked));
+        Ok(())
+    }
+
+    #[test]
+    fn founder_roster_does_not_consume_enrollment_slots() -> Result<()> {
+        let founder = Identity::generate();
+        let (genesis, pin) = GenesisBuilder::new(Namespace::new("capacity", 1)?, 1)
+            .founder(founder.peer_id(), "lab", founder.public_key())
+            .build()?;
+        let mut state = TrustState::new(&genesis, &pin)?;
+
+        // Populate only the two indices checked by confirmation. Exercise the
+        // last slot and the first rejection with actual signed records.
+        for i in 1..100_000 {
+            let id = format!("member-{i}");
+            state.members.insert(id.clone(), BTreeSet::new());
+            state.memberships.insert((id, "lab".into()));
+        }
+        let confirmation = |state: &TrustState, member: &Identity| -> Result<TrustRecord> {
+            let mut record = RecordBuilder::confirm_member(
+                state,
+                member.peer_id().to_string(),
+                "lab",
+                Some(member.peer_id()),
+                "manual",
+            );
+            record.sign(&founder)?.sign(member)?;
+            Ok(record.build())
+        };
+        let last = Identity::generate();
+        state.apply(&confirmation(&state, &last)?)?;
+        assert_eq!(state.members().len(), 100_001);
+        assert_eq!(state.memberships.len(), 100_001);
+        let before = state.checkpoint().clone();
+        let overflow = confirmation(&state, &Identity::generate())?;
+        let mut wrote = false;
+        let outcome = state.apply_with(&overflow, |_, _| {
+            wrote = true;
+            Ok(())
+        });
+        assert!(matches!(outcome, Err(Error::Capacity)));
+        assert!(!wrote);
+        assert_eq!(state.checkpoint(), &before);
+        assert_eq!(state.members().len(), 100_001);
+        Ok(())
+    }
 }

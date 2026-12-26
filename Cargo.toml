@@ -24,7 +24,7 @@ version = "0.2.0"
 edition = "2024"
 license = "GPL-3.0-only"
 repository = "https://github.com/yihtseu/Mistletoe"
-rust-version = "1.89.0"
+rust-version = "1.100.0"
 
 [workspace.dependencies]
 authority = { package = "mistletoe-authority", version = "0.2.0", path = "crates/authority" }

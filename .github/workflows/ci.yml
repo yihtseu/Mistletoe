@@ -16,6 +16,27 @@ permissions:
   contents: read
 
 jobs:
+  guest:
+    runs-on: ubuntu-latest
+    env:
+      CARGO_PROFILE_DEV_DEBUG: 0
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Execute and verify the sum guest
+        run: cargo test --locked -p mistletoe-agentic --features zkvm --test zkvm
+
+  minimum-rust:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Test declared minimum Rust
+        run: |
+          minimum=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["workspace"]["package"]["rust-version"])')
+          rustup toolchain install "$minimum" --profile minimal
+          cargo +"$minimum" test --workspace --locked
+
   check:
     runs-on: ubuntu-latest
     steps:
@@ -43,7 +64,9 @@ jobs:
         run: cargo clippy --locked --lib --no-deps -p mistletoe-protocol -p mistletoe-state -p mistletoe-identity -- -D clippy::disallowed_methods -D clippy::disallowed_types
 
       - name: MCP forwarding
-        run: cargo clippy --locked -p mistletoe-mcp --features forwarding -- -D warnings
+        run: |
+          cargo clippy --locked -p mistletoe-mcp --features forwarding -- -D warnings
+          cargo test --locked -p mistletoe-mcp --features forwarding
 
       - name: Test
-        run: cargo test --workspace --locked
+        run: cargo test --workspace --locked --features mistletoe-tests/consensus

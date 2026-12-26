@@ -1,0 +1,7 @@
+# Eight zero-padded u32 operands above eight words of job and policy commitment.
+begin
+    repeat.7
+        add
+    end
+    u32assert
+end

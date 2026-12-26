@@ -2,9 +2,14 @@
 #![doc = include_str!("../../../README.md")]
 //! Library assembly for identity and local or replicated governance.
 //!
-use std::{future::Future, path::PathBuf, sync::Arc, task::Poll, time::Duration};
+use std::{
+    collections::BTreeMap, future::Future, path::PathBuf, sync::Arc, task::Poll, time::Duration,
+};
 
-pub use authority::{authority::Authority, consensus::Cluster};
+pub use authority::{
+    authority::Authority,
+    consensus::{Cluster, consensus_payload_bytes},
+};
 pub use identity::{
     Identity,
     trust::{GenesisBuilder, RecordBuilder, TrustState},
@@ -13,6 +18,9 @@ pub use journal::{journal::Journal, trust::TrustView};
 pub use node::{AccessPolicy, NodeConfig, RoutingPolicy, SessionPolicy, attribute_session};
 pub use protocol::{Error, Namespace, Result, TrustGenesis};
 pub use state::{Domain, EmptyDomain};
+mod identity_sync;
+pub mod routing;
+pub mod workers;
 use tokio::{
     sync::{Mutex, mpsc, oneshot, watch},
     task::JoinSet,
@@ -170,18 +178,39 @@ impl<D: Domain> Config<D> {
     }
 
     pub fn validate(&self) -> Result<()> {
+        self.validate_replica(None)
+    }
+
+    fn validate_replica(&self, joining: Option<&Joining>) -> Result<()> {
         self.namespace.validate()?;
         if self.max_staleness.is_zero() || self.max_staleness == Duration::MAX {
             return Err(Error::protocol("max_staleness must be finite and positive"));
         }
         if let Some(consensus) = &self.consensus {
             let peers = consensus.peers()?;
-            if !peers
-                .values()
-                .any(|p| p.peer == self.identity.peer_id().to_string())
-            {
+            let local = self.identity.peer_id().to_string();
+            let initial = peers.values().any(|p| p.peer == local);
+            if let Some((id, seeds)) = joining {
+                state::governance::validate_consensus_members(seeds)?;
+                if *id == 0
+                    || initial
+                    || peers.contains_key(id)
+                    || seeds.iter().any(|(other, seed)| {
+                        (other == id) != (seed.peer == local)
+                            || peers.get(other).is_some_and(|p| p.peer != seed.peer)
+                    })
+                {
+                    return Err(Error::protocol(
+                        "joining voter requires a fresh id and matching peer identity",
+                    ));
+                }
+            } else if !initial {
                 return Err(Error::protocol("local identity must be a consensus member"));
             }
+        } else if joining.is_some() {
+            return Err(Error::protocol(
+                "joining requires the original consensus configuration",
+            ));
         }
         let pin = validate_genesis(&self.genesis, &self.namespace)?;
         let mut durable_paths = std::collections::HashSet::new();
@@ -217,6 +246,7 @@ impl<D: Domain> Config<D> {
             if name == "trust" {
                 paths.push(absolute.with_extension("trust-lock"));
                 paths.push(absolute.with_extension("trust-checkpoint"));
+                paths.push(absolute.with_extension("trust-segments"));
             } else {
                 paths.push(absolute.with_extension("lock"));
             }
@@ -259,6 +289,7 @@ pub struct Federation<D: Domain = EmptyDomain> {
     node: Arc<node::Node>,
     log: Arc<Mutex<journal::trust::TrustLog>>,
     view: TrustView,
+    identity_updates: Arc<Mutex<()>>,
     authority: Authority<D>,
     access: node::AccessPolicy,
     incoming: Option<mpsc::Receiver<node::IncomingSession>>,
@@ -309,9 +340,27 @@ async fn cancelled(mut stop: watch::Receiver<bool>) {
     let _ = stop.wait_for(|stopped| *stopped).await;
 }
 
+type Joining = (u64, BTreeMap<u64, authority::consensus::Peer>);
+
 impl<D: Domain> Federation<D> {
-    pub async fn start(mut config: Config<D>) -> Result<Self> {
-        config.validate()?;
+    pub async fn start(config: Config<D>) -> Result<Self> {
+        Box::pin(Self::start_replica(config, None)).await
+    }
+
+    /// Start or restart a non-genesis replica, without initializing a new cluster.
+    /// Keep the original consensus configuration for the genesis commitment.
+    /// Pin the current voters independently. Governance must admit this id and
+    /// peer before the leader will replicate to it. Never reuse retired IDs.
+    pub async fn start_joining(
+        config: Config<D>,
+        id: u64,
+        seeds: BTreeMap<u64, authority::consensus::Peer>,
+    ) -> Result<Self> {
+        Box::pin(Self::start_replica(config, Some((id, seeds)))).await
+    }
+
+    async fn start_replica(mut config: Config<D>, joining: Option<Joining>) -> Result<Self> {
+        config.validate_replica(joining.as_ref())?;
         let pin = TrustState::genesis_digest(&config.genesis)?;
         let log = journal::trust::TrustLog::open_with_namespace(
             &config.storage.trust,
@@ -327,7 +376,14 @@ impl<D: Domain> Federation<D> {
         config.network.namespace = config.namespace.clone();
         config.network.session_policy = config.session_policy;
         if let Some(consensus) = &config.consensus {
-            for address in &consensus.members {
+            let addresses = match &joining {
+                Some((_, seeds)) => seeds
+                    .values()
+                    .flat_map(|p| p.addresses.iter())
+                    .collect::<Vec<_>>(),
+                None => consensus.members.iter().collect(),
+            };
+            for address in addresses {
                 let addr: node::Multiaddr = address.parse().map_err(Error::protocol)?;
                 if !matches!(addr.iter().last(), Some(node::AddressProtocol::P2p(peer)) if peer == config.identity.peer_id())
                 {
@@ -348,19 +404,25 @@ impl<D: Domain> Federation<D> {
         let authority = async {
             Ok::<_, Error>(if let Some(consensus) = &config.consensus {
                 let peers = consensus.peers()?;
-                let id = peers
-                    .iter()
-                    .find(|(_, p)| p.peer == node.peer_id().to_string())
+                let id = joining
+                    .as_ref()
                     .map(|(id, _)| *id)
+                    .or_else(|| {
+                        peers
+                            .iter()
+                            .find(|(_, p)| p.peer == node.peer_id().to_string())
+                            .map(|(id, _)| *id)
+                    })
                     .ok_or(Error::Denied)?;
                 Authority::Replicated(
-                    Cluster::start(
+                    Cluster::start_with_seeds(
                         id,
                         node.clone(),
                         &config.storage.journal,
                         genesis,
                         peers,
                         (log.clone(), view.clone()),
+                        joining.map(|(_, seeds)| seeds),
                     )
                     .await?,
                 )
@@ -402,6 +464,7 @@ impl<D: Domain> Federation<D> {
             node,
             log,
             view,
+            identity_updates: Arc::new(Mutex::new(())),
             authority,
             access: config.access,
             incoming,
@@ -538,6 +601,7 @@ impl<D: Domain> Federation<D> {
     /// Explicit host confirmation of the locally verified identity head, including after expiry.
     /// The host must establish that this head is current; prefer synchronize for remote sources.
     pub async fn refresh(&self) -> Result<()> {
+        let _guard = self.identity_updates.lock().await;
         let log = self.log.lock().await;
         if *self.stop.borrow() {
             return Err(Error::Stopped);
@@ -549,8 +613,16 @@ impl<D: Domain> Federation<D> {
     pub async fn local_identity_history(&self) -> Result<journal::journal::TrustHistory> {
         self.log.lock().await.history_since(None)
     }
+    /// A bounded signed delta after an authenticated local prefix.
+    pub async fn identity_page(
+        &self,
+        from: &protocol::TrustCheckpoint,
+    ) -> Result<Vec<protocol::TrustRecord>> {
+        self.log.lock().await.page(from)
+    }
     /// Confirm an operator-reviewed identity checkpoint without a concurrent head change.
     pub async fn confirm_identity(&self, checkpoint: &protocol::TrustCheckpoint) -> Result<()> {
+        let _guard = self.identity_updates.lock().await;
         let log = self.log.lock().await;
         if *self.stop.borrow() {
             return Err(Error::Stopped);
@@ -562,6 +634,7 @@ impl<D: Domain> Federation<D> {
     }
     /// Append a fully signed identity record only while authorization is current.
     pub async fn append_identity(&self, record: protocol::TrustRecord) -> Result<()> {
+        let _guard = self.identity_updates.lock().await;
         let mut log = self.log.lock().await;
         if *self.stop.borrow() {
             return Err(Error::Stopped);
@@ -572,6 +645,7 @@ impl<D: Domain> Federation<D> {
 
     /// Pull and verify signed history from an authenticated peer with the same root.
     pub async fn synchronize(&self, peer: node::PeerId) -> Result<()> {
+        let _guard = self.identity_updates.lock().await;
         if *self.stop.borrow() {
             return Err(Error::Stopped);
         }

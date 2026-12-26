@@ -1,3 +1,5 @@
+mod enrollment;
+
 use agentic::{
     Error, Result, SERVICE,
     bridge::{Bridge, ClaimAuthorshipInput, RegisterArtifactInput},
@@ -48,15 +50,144 @@ enum Command {
         #[arg(long, default_value = "write")]
         permission: String,
     },
+    /// Export the current identity history and bridge destination for a new member.
+    Invite {
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long)]
+        output: PathBuf,
+    },
+    /// Verify an invitation and sign a membership request on the new device.
+    Join {
+        #[arg(long)]
+        invite: PathBuf,
+        /// Invitation digest received independently from the administrator.
+        #[arg(long)]
+        pin: String,
+        #[arg(long)]
+        key: PathBuf,
+        /// Request an extra device for this existing member instead of a new membership.
+        #[arg(long)]
+        member: Option<String>,
+        /// Destination for the local bridge configuration.
+        #[arg(long)]
+        config: PathBuf,
+        /// Destination for the request to return to the chair.
+        #[arg(long)]
+        output: PathBuf,
+    },
+    /// As chair, confirm a new member and grant limited access on a live voter.
+    Approve {
+        #[arg(long)]
+        config: PathBuf,
+        /// Device peer ID confirmed with the applicant separately.
+        #[arg(long)]
+        peer: String,
+        #[arg(long)]
+        input: PathBuf,
+        #[arg(long, default_value = "read", value_parser = ["read", "write"])]
+        permission: String,
+    },
     Serve {
         #[arg(long)]
         config: PathBuf,
         #[arg(long)]
         initialize: bool,
+        /// Public endpoint offered to other authenticated voters.
+        #[arg(long)]
+        advertise_mcp: Option<String>,
     },
     Bridge {
         #[arg(long)]
         config: PathBuf,
+    },
+    /// Pull and run one eligible inline task on this device without becoming a voter.
+    Work {
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long)]
+        task: Option<String>,
+    },
+    /// Continuously pull eligible tasks until interrupted.
+    Watch {
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long, default_value_t = 2000, value_parser = clap::value_parser!(u64).range(200..=10000))]
+        poll_ms: u64,
+        #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u8).range(1..=16))]
+        parallelism: u8,
+    },
+    /// Discover available resources across reviewed voter endpoints.
+    Discover {
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long)]
+        candidates: Option<PathBuf>,
+    },
+    /// Select an available executor for a task and request execution once.
+    Dispatch {
+        #[arg(long)]
+        config: PathBuf,
+        /// JSON array of candidate bridge configurations.
+        #[arg(long)]
+        candidates: Option<PathBuf>,
+        #[arg(long)]
+        task: String,
+    },
+    /// Reconcile verified evidence replicas and drain retiring stores.
+    RepairEvidence {
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long)]
+        once: bool,
+    },
+    /// Execute a pinned cross-federation delegation.
+    Delegate {
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long)]
+        task: String,
+    },
+    /// Settle verified completions against pre-funded sessions.
+    Settle {
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long)]
+        once: bool,
+    },
+    /// Derive a stable capability ID for the current partition set.
+    PartitionId {
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long)]
+        name: String,
+    },
+    /// Route a grant, submission or revocation to its owning partition.
+    PartitionApply {
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long)]
+        action: PathBuf,
+    },
+    /// Apply a JSON array in partition order with bounded cross-partition concurrency.
+    PartitionBatch {
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long)]
+        actions: PathBuf,
+        #[arg(long, default_value_t = 4, value_parser = clap::value_parser!(u8).range(1..=32))]
+        parallelism: u8,
+    },
+    /// Query a partition or run a task under its original capability.
+    PartitionCall {
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long)]
+        capability: String,
+        #[arg(long)]
+        tool: String,
+        #[arg(long)]
+        arguments: PathBuf,
     },
     Apply {
         #[arg(long)]
@@ -71,6 +202,11 @@ enum Command {
         tool: String,
         #[arg(long)]
         arguments: PathBuf,
+    },
+    /// Verify and print this voter's signed contribution report.
+    Contributions {
+        #[arg(long)]
+        config: PathBuf,
     },
     Draft {
         #[arg(long)]
@@ -87,6 +223,35 @@ enum Command {
         manifest: PathBuf,
         #[arg(long)]
         input: PathBuf,
+        #[arg(long)]
+        output: PathBuf,
+    },
+    /// Prove a sum job locally or verify a stored proof by digest.
+    #[cfg(feature = "zkvm")]
+    Zkvm {
+        #[arg(long)]
+        policy: PathBuf,
+        #[arg(long)]
+        job: PathBuf,
+        #[arg(long)]
+        store: PathBuf,
+        /// Omit to generate a new proof.
+        #[arg(long)]
+        verify: Option<String>,
+    },
+    /// Store an artifact or evidence directory and print its Merkle digest.
+    Store {
+        #[arg(long)]
+        store: PathBuf,
+        #[arg(long)]
+        bundle: PathBuf,
+    },
+    /// Export a verified bundle to a new directory.
+    Fetch {
+        #[arg(long)]
+        store: PathBuf,
+        #[arg(long)]
+        digest: String,
         #[arg(long)]
         output: PathBuf,
     },
@@ -224,10 +389,46 @@ async fn run(cli: Cli) -> Result<()> {
             )?;
             config::atomic_json(&manifest, &root)?;
         }
-        Command::Serve { config, initialize } => {
+        Command::Invite { config, output } => {
+            enrollment::invite(config::read_json(&config)?, &output).await?;
+        }
+        Command::Join {
+            invite,
+            pin,
+            key,
+            member,
+            config,
+            output,
+        } => {
+            enrollment::join(&invite, &pin, &key, member.as_deref(), &config, &output)?;
+        }
+        Command::Approve {
+            config,
+            peer,
+            input,
+            permission,
+        } => {
+            enrollment::approve(
+                config::read_json(&config)?,
+                &peer,
+                config::read_json(&input)?,
+                &permission,
+            )
+            .await?;
+        }
+        Command::Serve {
+            config,
+            initialize,
+            advertise_mcp,
+        } => {
             let config = config::read_json::<config::NodeConfig>(&config)?;
+            if initialize && config.join_voter.is_some() {
+                return Err(Error::protocol(
+                    "a joining voter cannot initialize the network",
+                ));
+            }
             let listener = tokio::net::TcpListener::bind(config.listen).await?;
-            let runtime = Runtime::start(config).await?;
+            let runtime = Runtime::start_with_endpoint(config, advertise_mcp).await?;
             if initialize {
                 runtime
                     .federation
@@ -250,6 +451,127 @@ async fn run(cli: Cli) -> Result<()> {
             joined?;
         }
         Command::Bridge { config } => Bridge::new(config::read_json(&config)?)?.stdio().await?,
+        Command::Work { config, task } => println!(
+            "{}",
+            Box::pin(agentic::worker::work_once(
+                config::read_json(&config)?,
+                task.map(protocol::agentic::TaskId)
+            ))
+            .await?
+        ),
+        Command::Watch {
+            config,
+            poll_ms,
+            parallelism,
+        } => {
+            let mut terminate =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+            let stop = async move {
+                tokio::select! { _ = tokio::signal::ctrl_c() => {}, _ = terminate.recv() => {} }
+            };
+            Box::pin(agentic::worker::work_pool_until(
+                config::read_json(&config)?,
+                std::time::Duration::from_millis(poll_ms),
+                usize::from(parallelism),
+                stop,
+            ))
+            .await?;
+        }
+        Command::Discover { config, candidates } => {
+            let bridge = Bridge::new(config::read_json(&config)?)?;
+            let report = match candidates {
+                Some(path) => bridge.discover_workers(config::read_json(&path)?).await?,
+                None => bridge.discover_network().await?,
+            };
+            println!("{report}");
+        }
+        Command::Dispatch {
+            config,
+            candidates,
+            task,
+        } => {
+            let bridge = Bridge::new(config::read_json(&config)?)?;
+            let peers = match candidates {
+                Some(path) => config::read_json(&path)?,
+                None => bridge.discover_voters().await?,
+            };
+            println!(
+                "{}",
+                Box::pin(bridge.dispatch_once(protocol::agentic::TaskId(task), peers)).await?
+            );
+        }
+        Command::RepairEvidence { config, once } => {
+            Box::pin(agentic::replication::run(&config, once)).await?
+        }
+        Command::Delegate { config, task } => println!(
+            "{}",
+            Box::pin(agentic::delegation::delegate(
+                config::read_json(&config)?,
+                protocol::agentic::TaskId(task)
+            ))
+            .await?
+        ),
+        Command::Settle { config, once } => {
+            let mut terminate =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+            let stop = async move {
+                tokio::select! { _ = tokio::signal::ctrl_c() => {}, _ = terminate.recv() => {} }
+            };
+            Box::pin(agentic::settlement::run(
+                config::read_json(&config)?,
+                once,
+                stop,
+            ))
+            .await?;
+        }
+        Command::PartitionId { config, name } => {
+            let partitions = agentic::partitions::Partitions::new(config::read_json(&config)?)?;
+            let id = partitions.capability(&name)?;
+            println!(
+                "{}",
+                json!({"capability":id,"partition":partitions.index(&id)?})
+            );
+        }
+        Command::PartitionApply { config, action } => {
+            let partitions = agentic::partitions::Partitions::new(config::read_json(&config)?)?;
+            println!(
+                "{}",
+                Box::pin(partitions.apply(config::read_json(&action)?)).await?
+            );
+        }
+        Command::PartitionBatch {
+            config,
+            actions,
+            parallelism,
+        } => {
+            let groups = agentic::partitions::Partitions::new(config::read_json(&config)?)?;
+            let results =
+                Box::pin(groups.batch(config::read_json(&actions)?, usize::from(parallelism)))
+                    .await?;
+            println!("{}", json!(results));
+            if results.iter().any(|r| r["status"] != "committed") {
+                return Err(Error::protocol(
+                    "incomplete batch, check task state before retrying",
+                ));
+            }
+        }
+        Command::PartitionCall {
+            config,
+            capability,
+            tool,
+            arguments,
+        } => {
+            let partitions = agentic::partitions::Partitions::new(config::read_json(&config)?)?;
+            println!(
+                "{}",
+                Box::pin(partitions.call(
+                    &protocol::agentic::CapabilityId(capability),
+                    &tool,
+                    config::read_json(&arguments)?,
+                ))
+                .await?
+            );
+        }
         Command::Apply { config, action } => println!(
             "{}",
             Bridge::new(config::read_json(&config)?)?
@@ -264,6 +586,12 @@ async fn run(cli: Cli) -> Result<()> {
             "{}",
             Bridge::new(config::read_json(&config)?)?
                 .call(&tool, config::read_json(&arguments)?)
+                .await?
+        ),
+        Command::Contributions { config } => println!(
+            "{}",
+            Bridge::new(config::read_json(&config)?)?
+                .call("contributions", json!({}))
                 .await?
         ),
         Command::Draft {
@@ -294,6 +622,33 @@ async fn run(cli: Cli) -> Result<()> {
                 &root.genesis.namespace,
             )?;
             config::atomic_json(&output, &record)?;
+        }
+        #[cfg(feature = "zkvm")]
+        Command::Zkvm {
+            policy,
+            job,
+            store,
+            verify,
+        } => {
+            let policy: agentic::zkvm::Policy = config::read_json(&policy)?;
+            let job = config::read_json(&job)?;
+            let id = if let Some(id) = verify {
+                policy.verify(&job, &agentic::content::evidence(&store, &id)?)?;
+                id
+            } else {
+                agentic::content::put_evidence(&store, &policy.prove(&job)?)?
+            };
+            println!("{id}");
+        }
+        Command::Store { store, bundle } => {
+            println!("{}", agentic::content::put(&store, &bundle)?);
+        }
+        Command::Fetch {
+            store,
+            digest,
+            output,
+        } => {
+            agentic::content::fetch(&store, &digest, &output)?;
         }
         Command::Artifact { config, input } => {
             let bridge = Bridge::new(config::read_json(&config)?)?;

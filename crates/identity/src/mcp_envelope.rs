@@ -1,5 +1,9 @@
 //! Opt-in MCP signatures. No transport or existing authorization path uses this module.
-use std::{collections::HashMap, sync::Mutex};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::{Arc, Mutex},
+};
 
 use multibase::Base;
 pub use protocol::{MCP_ENVELOPE_DOMAIN, McpAudience, McpClaims, McpEnvelope};
@@ -60,11 +64,46 @@ impl Verified {
     }
 }
 
+// Fixed-size keys bound memory even when signed requests carry large nonces.
+type NonceKey = [u8; 32];
+
+#[derive(Debug, Default)]
+struct ReplayEntries {
+    nonces: HashMap<NonceKey, Option<Arc<str>>>,
+    expirations: BTreeMap<u64, Vec<NonceKey>>,
+    members: HashMap<Arc<str>, usize>,
+}
+
+impl ReplayEntries {
+    fn expire(&mut self, now_ms: u64) {
+        while self
+            .expirations
+            .first_key_value()
+            .is_some_and(|(&end, _)| end < now_ms)
+        {
+            let Some((_, keys)) = self.expirations.pop_first() else {
+                break;
+            };
+            for key in keys {
+                if let Some(Some(member)) = self.nonces.remove(&key)
+                    && let Some(count) = self.members.get_mut(&member)
+                {
+                    *count -= 1;
+                    if *count == 0 {
+                        self.members.remove(&member);
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Share one cache across requests for an acceptance boundary. No live entry is evicted.
 #[derive(Debug)]
 pub struct ReplayCache {
     capacity: usize,
-    entries: Mutex<HashMap<(String, String), u64>>,
+    entries: Arc<Mutex<ReplayEntries>>,
+    quota: Option<(Arc<str>, usize)>,
 }
 
 impl Default for ReplayCache {
@@ -77,7 +116,18 @@ impl ReplayCache {
     pub fn new(capacity: usize) -> Self {
         Self {
             capacity,
-            entries: Mutex::new(HashMap::new()),
+            entries: Arc::default(),
+            quota: None,
+        }
+    }
+
+    /// All devices of a locally resolved member share one quota. Reserve space
+    /// only when verification inserts the nonce. Scope changes cannot reset replay.
+    pub fn for_member(&self, member: &str, limit: usize) -> Self {
+        Self {
+            capacity: self.capacity,
+            entries: self.entries.clone(),
+            quota: Some((Arc::from(member), limit)),
         }
     }
 
@@ -94,19 +144,35 @@ impl ReplayCache {
         if now_ms > retained_until {
             return Err(Error::Time("nonce retention already elapsed"));
         }
+        let key: NonceKey = Sha256::new()
+            .chain_update((signer.len() as u64).to_be_bytes())
+            .chain_update(signer.as_bytes())
+            .chain_update(nonce.as_bytes())
+            .finalize()
+            .into();
         let mut entries = self.entries.lock().map_err(|_| Error::CacheUnavailable)?;
-        let key = (signer.to_owned(), nonce.to_owned());
-        if entries.get(&key).is_some_and(|&end| now_ms <= end) {
+        entries.expire(now_ms);
+        if entries.nonces.contains_key(&key) {
             return Err(Error::Replay);
         }
-        entries.remove(&key);
-        if entries.len() >= self.capacity {
-            entries.retain(|_, end| now_ms <= *end);
-        }
-        if entries.len() >= self.capacity {
+        if entries.nonces.len() >= self.capacity {
             return Err(Error::CacheFull);
         }
-        entries.insert(key, retained_until);
+        let owner = if let Some((member, limit)) = &self.quota {
+            if entries.members.get(member).copied().unwrap_or_default() >= *limit {
+                return Err(Error::CacheFull);
+            }
+            *entries.members.entry(member.clone()).or_default() += 1;
+            Some(member.clone())
+        } else {
+            None
+        };
+        entries.nonces.insert(key, owner);
+        entries
+            .expirations
+            .entry(retained_until)
+            .or_default()
+            .push(key);
         Ok(())
     }
 }
@@ -348,4 +414,58 @@ fn canonical_value(value: &Value, bytes: &mut Vec<u8>) -> Result<()> {
 
 pub fn request_digest(request: &Value) -> Result<String> {
     Ok(protocol::digest(&request_bytes(request)?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn member_quota_spans_devices_and_expires_only_after_retention() -> Result<()> {
+        let cache = ReplayCache::new(2);
+        let alice = cache.for_member("alice", 1);
+        let bob = cache.for_member("bob", 1);
+        alice.check_and_insert("a", "1", 20, 0)?;
+        assert_eq!(
+            alice.check_and_insert("second", "1", 10, 0),
+            Err(Error::CacheFull)
+        );
+        assert_eq!(bob.check_and_insert("a", "1", 10, 0), Err(Error::Replay));
+        bob.check_and_insert("b", "1", 10, 0)?;
+        let boundary = 10 + REPLAY_RETENTION_MS;
+        assert_eq!(
+            cache.check_and_insert("c", "1", boundary, boundary),
+            Err(Error::CacheFull)
+        );
+        bob.check_and_insert("b", "2", boundary, boundary + 1)?;
+        assert_eq!(
+            alice.check_and_insert("a", "1", boundary, boundary + 1),
+            Err(Error::Replay)
+        );
+        alice.check_and_insert("second", "1", boundary, boundary + 11)?;
+        Ok(())
+    }
+
+    #[test]
+    fn many_active_members_and_unused_scopes_are_bounded_by_live_nonces() -> Result<()> {
+        let cache = ReplayCache::new(1000);
+        for i in 0..1000 {
+            let name = i.to_string();
+            cache
+                .for_member(&name, 1)
+                .check_and_insert(&name, "request", 0, 0)?;
+        }
+        assert_eq!(
+            cache
+                .for_member("extra", 1)
+                .check_and_insert("extra", "x", 0, 0),
+            Err(Error::CacheFull)
+        );
+        cache.check_and_insert("next", "request", 2, REPLAY_RETENTION_MS + 1)?;
+        let entries = cache.entries.lock().unwrap();
+        assert!(entries.members.is_empty());
+        assert_eq!(entries.nonces.len(), 1);
+        assert_eq!(entries.expirations.len(), 1);
+        Ok(())
+    }
 }

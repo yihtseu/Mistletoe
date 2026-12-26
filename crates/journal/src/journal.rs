@@ -53,6 +53,37 @@ struct Entry {
     state_hash: String,
 }
 
+// The active tail stays at the configured journal path. Its first signed
+// revision identifies exactly which immutable segments are needed on replay.
+const SEGMENT_ENTRIES: usize = 32;
+const MAX_SEGMENT_BYTES: usize = 64 * 1024 * 1024;
+
+fn segment_path(path: &Path, first_revision: u64) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(format!(".{first_revision}.audit"));
+    PathBuf::from(name)
+}
+
+fn read_segment(path: &Path) -> Result<Vec<Entry>> {
+    if path.metadata()?.len() > MAX_SEGMENT_BYTES as u64 {
+        return Err(Error::Capacity);
+    }
+    let entries: Vec<Entry> =
+        serde_json::from_slice(&std::fs::read(path)?).map_err(Error::protocol)?;
+    if entries.is_empty() || entries.len() > SEGMENT_ENTRIES {
+        return Err(Error::protocol("invalid audit segment length"));
+    }
+    Ok(entries)
+}
+
+fn publish(parent: &Path, path: &Path, bytes: &[u8]) -> Result<()> {
+    let mut file = tempfile::NamedTempFile::new_in(parent)?;
+    file.write_all(bytes)?;
+    file.as_file().sync_all()?;
+    file.persist(path).map_err(|e| Error::Io(e.error))?;
+    Ok(())
+}
+
 pub struct Journal<D: Domain> {
     namespace: protocol::Namespace,
     path: PathBuf,
@@ -61,7 +92,8 @@ pub struct Journal<D: Domain> {
     genesis: State<D>,
     state: State<D>,
     genesis_hash: String,
-    trust: Option<identity::trust::TrustState>,
+    trust: Option<std::sync::Arc<identity::trust::TrustState>>,
+    projection: Option<crate::governance::Projection>,
     events: tokio::sync::watch::Sender<crate::events::Event>,
 }
 
@@ -81,48 +113,75 @@ impl<D: Domain> Journal<D> {
             .open(path.with_extension("lock"))?;
         lock.try_lock().map_err(Error::protocol)?;
         let genesis_hash = digest(&serde_json::to_vec(&genesis).map_err(Error::protocol)?);
-        let entries: Vec<Entry> = if path.exists() {
-            if path.metadata()?.len() > 64 * 1024 * 1024 {
-                return Err(Error::Capacity);
-            }
-            serde_json::from_slice(&std::fs::read(&path)?).map_err(Error::protocol)?
+        let entries = if path.try_exists()? {
+            read_segment(&path)?
         } else {
             Vec::new()
         };
+        let tail_revision = match entries.first() {
+            Some(first) => {
+                first
+                    .command
+                    .verify_with_namespace::<D>(&namespace)?
+                    .1
+                    .command
+                    .revision
+            }
+            None => genesis.revision,
+        };
         let mut state = genesis.clone();
         let mut trust = None;
+        let mut projection = None;
         let mut previous = genesis_hash.clone();
-        for entry in &entries {
-            if entry.previous != previous {
-                return Err(Error::protocol("journal chain mismatch"));
-            }
-            {
-                let history = &entry.identity;
-                advance_identity(&state, &mut trust, history, &namespace)?;
-                let (actor, bound) = entry.command.verify_with_namespace::<D>(&namespace)?;
-                let identity = trust.as_ref().ok_or(Error::Denied)?;
-                if bound.genesis != genesis_hash
-                    || bound.previous != previous
-                    || bound.identity != *identity.checkpoint()
-                    || !valid_expiry(bound.command.expires_ms, entry.time_ms)
-                {
-                    return Err(Error::Denied);
+        loop {
+            let archived;
+            let segment = if state.revision < tail_revision {
+                archived = read_segment(&segment_path(&path, state.revision))?;
+                &archived
+            } else {
+                &entries
+            };
+            let at_tail = state.revision == tail_revision;
+            for entry in segment {
+                if entry.previous != previous {
+                    return Err(Error::protocol("journal chain mismatch"));
                 }
-                state.apply(
-                    &actor,
-                    bound.command.revision,
-                    entry.time_ms,
-                    bound.command.action,
-                    identity,
-                )?;
+                {
+                    let history = &entry.identity;
+                    advance_identity(&state, &mut trust, history, &namespace)?;
+                    let (actor, bound) = entry.command.verify_with_namespace::<D>(&namespace)?;
+                    let identity = trust.as_ref().ok_or(Error::Denied)?;
+                    if bound.genesis != genesis_hash
+                        || bound.previous != previous
+                        || bound.identity != *identity.checkpoint()
+                        || !valid_expiry(bound.command.expires_ms, entry.time_ms)
+                    {
+                        return Err(Error::Denied);
+                    }
+                    state.apply_cached(
+                        &actor,
+                        bound.command.revision,
+                        entry.time_ms,
+                        bound.command.action,
+                        identity,
+                        &mut projection,
+                    )?;
+                }
+                if entry.version != 1 {
+                    return Err(Error::protocol("unsupported journal version"));
+                }
+                if digest(&serde_json::to_vec(&state).map_err(Error::protocol)?) != entry.state_hash
+                {
+                    return Err(Error::protocol("journal state mismatch"));
+                }
+                previous = digest(&serde_json::to_vec(entry).map_err(Error::protocol)?);
             }
-            if entry.version != 1 {
-                return Err(Error::protocol("unsupported journal version"));
+            if at_tail {
+                break;
             }
-            if digest(&serde_json::to_vec(&state).map_err(Error::protocol)?) != entry.state_hash {
-                return Err(Error::protocol("journal state mismatch"));
+            if state.revision > tail_revision {
+                return Err(Error::protocol("audit segments overlap"));
             }
-            previous = digest(&serde_json::to_vec(entry).map_err(Error::protocol)?);
         }
         let (events, _) = tokio::sync::watch::channel(crate::events::Event {
             revision: state.revision,
@@ -132,6 +191,7 @@ impl<D: Domain> Journal<D> {
         Ok(Self {
             namespace,
             trust,
+            projection,
             events,
             path,
             _lock: lock,
@@ -157,10 +217,17 @@ impl<D: Domain> Journal<D> {
         &self.state
     }
     fn commit(&mut self, entry: Entry, next: State<D>) -> Result<()> {
-        let mut entries = self.entries.clone();
+        let mut entries = Vec::new();
+        if self.entries.len() < SEGMENT_ENTRIES {
+            entries.clone_from(&self.entries);
+        }
         entries.push(entry);
-        let bytes = serde_json::to_vec(&entries).map_err(Error::protocol)?;
-        if bytes.len() > 64 * 1024 * 1024 {
+        let mut bytes = serde_json::to_vec(&entries).map_err(Error::protocol)?;
+        if bytes.len() > MAX_SEGMENT_BYTES && entries.len() > 1 {
+            entries.drain(..entries.len() - 1);
+            bytes = serde_json::to_vec(&entries).map_err(Error::protocol)?;
+        }
+        if bytes.len() > MAX_SEGMENT_BYTES {
             return Err(Error::Capacity);
         }
         let parent = self
@@ -168,10 +235,16 @@ impl<D: Domain> Journal<D> {
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or(Path::new("."));
-        let mut file = tempfile::NamedTempFile::new_in(parent)?;
-        file.write_all(&bytes)?;
-        file.as_file().sync_all()?;
-        file.persist(&self.path).map_err(|e| Error::Io(e.error))?;
+        if entries.len() == 1 && !self.entries.is_empty() {
+            // Persist the old tail before replacing it. A crash before the
+            // replacement leaves an unreferenced copy, safe to overwrite.
+            let start = self.state.revision - self.entries.len() as u64;
+            let prior = serde_json::to_vec(&self.entries).map_err(Error::protocol)?;
+            publish(parent, &segment_path(&self.path, start), &prior)?;
+            #[cfg(unix)]
+            File::open(parent)?.sync_all()?;
+        }
+        publish(parent, &self.path, &bytes)?;
         // Rename is the logical commit point. Keep memory consistent even when the
         // subsequent directory fsync reports uncertain crash durability.
         self.entries = entries;
@@ -358,19 +431,31 @@ impl SignedCommand {
 }
 fn advance_identity<D: Domain>(
     state: &State<D>,
-    trust: &mut Option<identity::trust::TrustState>,
+    trust: &mut Option<std::sync::Arc<identity::trust::TrustState>>,
     history: &TrustHistory,
     namespace: &protocol::Namespace,
 ) -> Result<()> {
     let binding = &state.core.identity;
-    let genesis = identity::trust::TrustState::new_with_namespace(
-        &history.genesis,
-        &binding.genesis,
-        namespace.clone(),
-    )?;
-    let current = trust.get_or_insert(genesis);
-    for record in &history.records {
-        current.apply(record)?;
+    let current = match trust {
+        Some(existing) => {
+            if identity::trust::TrustState::genesis_digest(&history.genesis)? != binding.genesis {
+                return Err(Error::Denied);
+            }
+            existing
+        }
+        None => trust.insert(std::sync::Arc::new(
+            identity::trust::TrustState::new_with_namespace(
+                &history.genesis,
+                &binding.genesis,
+                namespace.clone(),
+            )?,
+        )),
+    };
+    if !history.records.is_empty() {
+        let state = std::sync::Arc::make_mut(current);
+        for record in &history.records {
+            state.apply(record)?;
+        }
     }
     Ok(())
 }
@@ -416,13 +501,13 @@ impl<D: Domain> Journal<D> {
         if trust.checkpoint() != current.checkpoint() || bound.identity != *trust.checkpoint() {
             return Err(Error::Denied);
         }
-        let mut next = self.state.clone();
-        next.apply(
+        let next = self.state.transition_cached(
             &actor,
             bound.command.revision,
             now,
             bound.command.action,
             &trust,
+            &mut self.projection,
         )?;
         if serde_json::to_vec(&next).map_err(Error::protocol)?.len() > MAX_SNAPSHOT - 1024 {
             return Err(Error::Capacity);

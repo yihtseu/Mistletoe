@@ -1,0 +1,12 @@
+{
+  "guest_digest": "e65c0b49c92948343b5c13c585f613a1b7329be9e9e7930a00483c0deb82f79e",
+  "soundness": {
+    "reject_unproven_stubs": true,
+    "reject_undeclared_axioms": true,
+    "reject_specification_drift": true,
+    "timeout_ms": 120000,
+    "max_memory_bytes": 2147483648
+  },
+  "min_security_bits": 96,
+  "max_proof_bytes": 8388608
+}

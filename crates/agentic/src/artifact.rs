@@ -61,18 +61,48 @@ fn collect(dir: &Path, prefix: &str, files: &mut Vec<(String, PathBuf)>) -> Resu
 
 /// Merkle root of every regular file under `bundle`, as lowercase hex.
 pub fn bundle_digest(bundle: &Path) -> Result<String> {
-    if !bundle.is_dir() {
+    read_bundle(bundle, None)
+}
+
+/// When staging a bundle, hash exactly the bytes copied to the private directory.
+pub(crate) fn read_bundle(bundle: &Path, stage: Option<&Path>) -> Result<String> {
+    if !bundle.symlink_metadata()?.is_dir() {
         return Err(Error::protocol("bundle must be a directory"));
     }
     let mut files = Vec::new();
-    collect(bundle, "", &mut files)?;
+    if collect(bundle, "", &mut files)? > MAX_BUNDLE_BYTES {
+        return Err(Error::Capacity);
+    }
     if files.is_empty() {
         return Err(Error::protocol("bundle contains no files"));
     }
     files.sort();
     let mut contents = Vec::with_capacity(files.len());
+    let mut remaining = MAX_BUNDLE_BYTES;
     for (relative, absolute) in &files {
-        contents.push((relative.clone(), fs::read(absolute)?));
+        use std::io::Read;
+        let mut bytes = Vec::new();
+        fs::File::open(absolute)?
+            .take(remaining + 1)
+            .read_to_end(&mut bytes)?;
+        remaining = remaining
+            .checked_sub(bytes.len() as u64)
+            .ok_or(Error::Capacity)?;
+        if let Some(root) = stage {
+            let target = root.join(relative);
+            let parent = target.parent().ok_or(Error::Denied)?;
+            fs::create_dir_all(parent)?;
+            let mut file = fs::File::create_new(&target)?;
+            file.write_all(&bytes)?;
+            file.sync_all()?;
+            for dir in parent.ancestors() {
+                fs::File::open(dir)?.sync_all()?;
+                if dir == root {
+                    break;
+                }
+            }
+        }
+        contents.push((relative.clone(), bytes));
     }
     merkle::root(
         contents

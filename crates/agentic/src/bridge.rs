@@ -5,9 +5,7 @@ use crate::{
     wire,
 };
 use identity::{Identity, mcp_envelope as envelope};
-use journal::journal::{
-    Command, Request, Response, SignedCommand, TrustHistory, TrustedCommand, now_ms,
-};
+use journal::journal::{Command, Response, SignedCommand, TrustHistory, TrustedCommand, now_ms};
 use protocol::{
     McpAudience, McpClaims,
     research::{ArtifactId, ArtifactKind, ResearchArtifact, attribution},
@@ -26,30 +24,48 @@ use serde_json::{Value, json};
 use std::{path::PathBuf, sync::Arc};
 use tokio::io::{AsyncRead, AsyncWrite};
 
+mod consensus;
+
 pub struct Bridge {
     pub config: BridgeConfig,
     key: Identity,
     http: reqwest::Client,
-    checkpoint: tokio::sync::Mutex<Option<protocol::TrustCheckpoint>>,
+    trust: tokio::sync::Mutex<identity::trust::TrustState>,
 }
 impl Bridge {
+    pub(crate) async fn trust_at(
+        &self,
+        checkpoint: &protocol::TrustCheckpoint,
+    ) -> Result<tokio::sync::MutexGuard<'_, identity::trust::TrustState>> {
+        let trust = self.trust.lock().await;
+        if trust.checkpoint() != checkpoint {
+            return Err(Error::Conflict);
+        }
+        Ok(trust)
+    }
+
+    pub(crate) fn signer(&self) -> identity::PeerId {
+        self.key.peer_id()
+    }
+
     pub fn new(config: BridgeConfig) -> Result<Self> {
-        let checkpoint = config.manifest.trust()?.checkpoint().clone();
+        let trust = config.manifest.trust()?;
         config::endpoint(&config.endpoint)?;
-        if !config
-            .manifest
-            .consensus()
-            .peers()?
-            .values()
-            .any(|peer| peer.peer == config.node_peer)
-        {
+        let voters = match &config.pinned_voters {
+            Some(voters) => {
+                state::governance::validate_consensus_members(voters)?;
+                voters
+            }
+            None => &config.manifest.consensus().peers()?,
+        };
+        if !voters.values().any(|peer| peer.peer == config.node_peer) {
             return Err(Error::Denied);
         }
         Ok(Self {
             key: Identity::load(&config.key_file)?,
             http: config::http_client()?,
             config,
-            checkpoint: tokio::sync::Mutex::new(Some(checkpoint)),
+            trust: tokio::sync::Mutex::new(trust),
         })
     }
     pub async fn rpc(&self, method: &str, params: Value) -> Result<Value> {
@@ -107,10 +123,62 @@ impl Bridge {
             })
     }
     pub async fn call(&self, name: &str, arguments: Value) -> Result<Value> {
+        match name {
+            "completion" => {
+                let crate::contributions::Lookup { task } =
+                    serde_json::from_value(arguments).map_err(Error::protocol)?;
+                protocol::validate_digest(&task.0)?;
+                let challenge = uuid::Uuid::new_v4().to_string();
+                let report = self
+                    .remote_call(
+                        "contribution_report",
+                        json!({"challenge":challenge,"task":task}),
+                    )
+                    .await?;
+                crate::contributions::verify_completion(
+                    &report,
+                    &self.config.node_peer,
+                    &self.config.manifest.application_pin()?,
+                    &challenge,
+                    &task,
+                )?;
+                Ok(report)
+            }
+            "contributions" if arguments == json!({}) => {
+                let challenge = uuid::Uuid::new_v4().to_string();
+                let report = self
+                    .remote_call("contribution_report", json!({"challenge":challenge}))
+                    .await?;
+                crate::contributions::verify(
+                    &report,
+                    &self.config.node_peer,
+                    &self.config.manifest.application_pin()?,
+                    &challenge,
+                )?;
+                Ok(report)
+            }
+            "contributions" => Err(Error::Denied),
+            "consensus_status" if arguments == json!({}) => self.consensus_status().await,
+            "consensus_status" => Err(Error::Denied),
+            "consensus_set_members" => {
+                self.set_consensus_members(
+                    serde_json::from_value(arguments).map_err(Error::protocol)?,
+                )
+                .await
+            }
+            _ => self.remote_call(name, arguments).await,
+        }
+    }
+    async fn remote_call(&self, name: &str, arguments: Value) -> Result<Value> {
         let result = self
             .rpc("tools/call", json!({"name":name,"arguments":arguments}))
             .await?;
         if result["isError"] == true {
+            if name == "application_submit"
+                && result["_meta"]["mistletoe/error"] == json!(protocol::ClientErrorCode::Conflict)
+            {
+                return Err(Error::Conflict);
+            }
             return Err(Error::protocol(result));
         }
         result
@@ -128,33 +196,85 @@ impl Bridge {
         }
         let history: TrustHistory =
             serde_json::from_value(value["history"].clone()).map_err(Error::protocol)?;
-        let trust = self.config.manifest.verify_history(&history)?;
-        let mut checkpoint = self.checkpoint.lock().await;
-        if checkpoint.as_ref().is_some_and(|known| {
-            known.sequence > trust.checkpoint().sequence
-                || (known.sequence == trust.checkpoint().sequence && known != trust.checkpoint())
-        }) {
-            return Err(Error::Denied);
-        }
-        if let Some(known) = checkpoint.as_ref() {
-            let mut replay = identity::trust::TrustState::new_with_namespace(
-                &history.genesis,
-                &self.config.manifest.genesis_pin,
-                self.config.manifest.genesis.namespace.clone(),
-            )?;
-            for record in history.records.iter().take(known.sequence as usize) {
-                replay.apply(record)?;
-            }
-            if replay.checkpoint() != known {
+        let mut trust = self.trust.lock().await;
+        let known = trust.checkpoint().clone();
+        let mut replay = identity::trust::TrustState::new_with_namespace(
+            &history.genesis,
+            &self.config.manifest.genesis_pin,
+            self.config.manifest.genesis.namespace.clone(),
+        )?;
+        for record in &history.records {
+            replay.apply(record)?;
+            if replay.checkpoint().sequence == known.sequence && replay.checkpoint() != &known {
                 return Err(Error::Denied);
             }
         }
-        *checkpoint = Some(trust.checkpoint().clone());
+        if replay.checkpoint().sequence < known.sequence {
+            return Err(Error::Denied);
+        }
+        *trust = replay;
         Ok((response, history))
     }
+
+    // Keep only the verified projection. No full history crosses the wire
+    // when the bridge and voter already agree on the signed identity head.
+    pub(crate) async fn current(&self) -> Result<(Response<Domains>, protocol::TrustCheckpoint)> {
+        let mut trust = self.trust.lock().await;
+        loop {
+            let from = trust.checkpoint().clone();
+            let mut page = self.remote_call("application_delta", json!(from)).await?;
+            if let Some(records) = page.get_mut("records") {
+                let records: Vec<protocol::TrustRecord> =
+                    serde_json::from_value(records.take()).map_err(Error::protocol)?;
+                if records.is_empty() || records.len() > protocol::MAX_TRUST_PAGE {
+                    return Err(Error::Denied);
+                }
+                for record in records {
+                    trust.apply(&record)?;
+                }
+                continue;
+            }
+            if page["checkpoint"] != json!(from) {
+                return Err(Error::Denied);
+            }
+            let response: Response<Domains> =
+                serde_json::from_value(page["snapshot"].take()).map_err(Error::protocol)?;
+            response.verify(&self.config.manifest.application_pin()?)?;
+            if response.error.is_some() {
+                return Err(Error::Denied);
+            }
+            return Ok((response, from));
+        }
+    }
     pub async fn apply(&self, action: impl Into<DomainsAction>) -> Result<Value> {
-        let (response, history) = self.snapshot().await?;
-        let trust = self.config.manifest.verify_history(&history)?;
+        let (response, checkpoint) = self.current().await?;
+        let state = response.state.as_ref().ok_or(Error::Denied)?;
+        let mut action = action.into();
+        let upload = crate::arguments::compact(
+            &mut action,
+            &state.domain.agentic,
+            &self.key.peer_id().to_string(),
+            &self.config.node_peer,
+        )?;
+        let committed = self
+            .submit(
+                response,
+                checkpoint,
+                state::governance::Action::Domain(action),
+            )
+            .await?;
+        if let Some(upload) = upload {
+            self.call("task_arguments_put", upload).await.map_err(|error|
+                Error::protocol(format!("task committed but argument upload failed; retry the same submission: {error}")))?;
+        }
+        Ok(committed)
+    }
+    pub(crate) async fn submit(
+        &self,
+        response: Response<Domains>,
+        checkpoint: protocol::TrustCheckpoint,
+        action: state::governance::Action<Domains>,
+    ) -> Result<Value> {
         let proof = response.proof.ok_or(Error::Denied)?;
         let state = response.state.ok_or(Error::Denied)?;
         let command = SignedCommand::sign_with_namespace(
@@ -162,17 +282,17 @@ impl Bridge {
             TrustedCommand {
                 genesis: proof.genesis_hash,
                 previous: proof.head.ok_or(Error::Denied)?,
-                identity: trust.checkpoint().clone(),
+                identity: checkpoint,
                 command: Command {
                     revision: state.revision,
                     expires_ms: now_ms()? + REQUEST_TTL_MS,
-                    action: state::governance::Action::<Domains>::Domain(action.into()),
+                    action,
                 },
             },
             &self.config.manifest.genesis.namespace,
         )?;
-        let (tool, arguments) = journal::mcp::request_tool(&Request::Execute { command, history })?;
-        self.call(tool, arguments).await
+        let arguments = journal::mcp::submit_arguments(&command)?;
+        self.remote_call("application_submit", arguments).await
     }
     pub async fn register_artifact(&self, input: RegisterArtifactInput) -> Result<Value> {
         let content_digest = artifact::bundle_digest(&input.bundle)?;
@@ -238,7 +358,7 @@ impl Bridge {
             .get(&id)
             .ok_or(Error::NotFound)?;
         Ok(json!({
-            "schema": "mistletoe.receipt-bundle/v1",
+            "schema": "mistletoe.receipt-bundle/v2",
             "namespace": self.config.manifest.genesis.namespace,
             "genesis_pin": self.config.manifest.genesis_pin,
             "binding": self.config.manifest.binding(),
@@ -260,13 +380,59 @@ impl Bridge {
         ]);
         Ok(vec![
             mcp_tool(
+                "worker_heartbeat",
+                "Replace or withdraw this device's capacity advertisement on the configured voter",
+                crate::directory::heartbeat_schema()?,
+            ),
+            mcp_tool(
+                "worker_list",
+                "List available workers known to this voter, optionally filtered by tool",
+                crate::directory::list_schema()?,
+            ),
+            mcp_tool(
+                "node_capacity",
+                "Read the node's current resource capacity and adaptive function decisions",
+                json!({"type":"object","additionalProperties":false}),
+            ),
+            mcp_tool(
+                "consensus_status",
+                "Read the authorized voter roster, effective Raft voters and convergence status",
+                json!({"type":"object","additionalProperties":false}),
+            ),
+            mcp_tool(
+                "consensus_set_members",
+                "Admin only. Replace the complete voter roster at a reviewed revision. Check consensus_status until converged.",
+                serde_json::to_value(schemars::schema_for!(consensus::Change))
+                    .map_err(Error::protocol)?,
+            ),
+            mcp_tool(
+                "identity_member",
+                "Look up a device at the last verified identity head",
+                crate::membership::schema()?,
+            ),
+            mcp_tool(
+                "agent_page",
+                "Read a node-reported page of tasks or capabilities. Continue using next_after and revision.",
+                crate::page::schema()?,
+            ),
+            mcp_tool(
                 "agent_state",
                 "Read the permissioned chain and verified identity history",
                 json!({"type":"object","additionalProperties":false}),
             ),
             mcp_tool(
+                "completion",
+                "Verify voter-signed completion evidence for a task without exporting its output",
+                json!({"type":"object","properties":{"task":{"type":"string"}},"required":["task"],"additionalProperties":false}),
+            ),
+            mcp_tool(
+                "contributions",
+                "Verify signed per-device execution and verification outcomes at a committed revision",
+                json!({"type":"object","additionalProperties":false}),
+            ),
+            mcp_tool(
                 "agent_apply",
-                "Sign and submit an on-chain action with the local key",
+                "Sign and submit a federation action with the local key",
                 schema,
             ),
             mcp_tool(
@@ -313,12 +479,27 @@ impl Bridge {
             ),
         ])
     }
-    async fn dispatch_tool(&self, name: &str, arguments: Value) -> Result<Value> {
+    pub(crate) async fn dispatch_tool(&self, name: &str, arguments: Value) -> Result<Value> {
         match name {
+            "identity_member" => {
+                let lookup: crate::membership::Lookup =
+                    serde_json::from_value(arguments).map_err(Error::protocol)?;
+                let checkpoint = self.trust.lock().await.checkpoint().clone();
+                Ok(
+                    json!({"member":self.member_at(&lookup.device,&checkpoint).await?,"checkpoint":checkpoint}),
+                )
+            }
+            "worker_heartbeat"
+            | "worker_list"
+            | "agent_page"
+            | "node_capacity"
+            | "consensus_status"
+            | "consensus_set_members" => self.call(name, arguments).await,
             "agent_state" if arguments == json!({}) => {
                 let (snapshot, history) = self.snapshot().await?;
                 Ok(json!({"snapshot": snapshot, "history": history}))
             }
+            "completion" | "contributions" => self.call(name, arguments).await,
             "agent_apply" => {
                 self.apply(
                     serde_json::from_value::<DomainsAction>(arguments).map_err(Error::protocol)?,

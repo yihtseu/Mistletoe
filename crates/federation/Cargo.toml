@@ -11,6 +11,9 @@ rust-version.workspace = true
 name = "federation"
 
 [dependencies]
+futures = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
 protocol = { workspace = true }
 identity = { workspace = true }
 state = { workspace = true }

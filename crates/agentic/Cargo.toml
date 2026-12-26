@@ -15,7 +15,12 @@ name = "agentic"
 name = "mistletoe"
 path = "src/main.rs"
 
+[features]
+zkvm = ["dep:miden-vm"]
+
 [dependencies]
+futures = { workspace = true }
+miden-vm = { version = "=0.36.7", optional = true }
 federation = { workspace = true }
 protocol = { workspace = true }
 identity = { workspace = true }
@@ -33,6 +38,9 @@ clap = { workspace = true, features = ["derive"] }
 uuid = { workspace = true, features = ["v4"] }
 multibase = { workspace = true }
 tempfile = { workspace = true }
+
+[dev-dependencies]
+openraft = { workspace = true }
 
 [lints.rust]
 unsafe_code = "forbid"

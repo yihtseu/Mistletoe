@@ -246,8 +246,16 @@ pub(crate) mod fixtures {
         status: VerificationStatus,
     ) -> VerificationReceipt {
         VerificationReceipt {
+            subject: Box::new(protocol::research::VerificationSubject {
+                task_digest: digest("task"),
+                result_digest: digest("result"),
+                specification_digest: digest("spec"),
+                policy_digest: digest("policy"),
+            }),
             artifact_id: artifact_id.clone(),
             verifier_profile: VerifierProfile {
+                organization: verifier.into(),
+                check: protocol::research::CheckKind::FormalProof,
                 verifier_id: VerifierId(verifier.into()),
                 toolchain_name: toolchain_name.into(),
                 toolchain_version: toolchain_version.into(),

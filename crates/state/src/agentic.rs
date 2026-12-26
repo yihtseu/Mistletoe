@@ -6,11 +6,20 @@ use std::collections::BTreeMap;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Agentic;
-#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+mod archive;
+pub use archive::{ArchivedCapability, ArchivedTask, Outcome};
+
+#[derive(Clone, Debug, Default, Serialize, PartialEq, Eq)]
 pub struct AgenticState {
     pub tools: BTreeMap<ToolId, RegisteredTool>,
     pub capabilities: BTreeMap<CapabilityId, Capability>,
     pub tasks: BTreeMap<TaskId, Task>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub archived_tasks: BTreeMap<TaskId, ArchivedTask>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub archived_capabilities: BTreeMap<CapabilityId, ArchivedCapability>,
+    #[serde(skip)]
+    deadlines: archive::Deadlines,
 }
 
 fn json(value: &str) -> Result<serde_json::Value> {
@@ -71,7 +80,8 @@ fn release(capability: &mut Capability, units: u64) -> Result<()> {
         .ok_or(Error::Denied)?;
     Ok(())
 }
-fn active<'a>(
+/// Check current grant, membership, generation and expiry before returning the tool.
+pub fn active<'a>(
     state: &'a AgenticState,
     task: &Task,
     ctx: &Context<'_>,
@@ -105,14 +115,21 @@ fn leased(task: &Task, ctx: &Context<'_>, attempt: u64, running: bool) -> Result
     }
     Ok(lease.clone())
 }
-fn finish(task: &mut Task, value: Receipt) -> Result<()> {
+fn finished(value: Receipt) -> Result<TaskState> {
     receipt(&value)?;
-    task.state = if value.is_error {
+    Ok(if value.is_error {
         TaskState::Failed { receipt: value }
     } else {
         TaskState::Succeeded { receipt: value }
-    };
-    Ok(())
+    })
+}
+
+impl archive::Deadlines {
+    fn change(&mut self, task: &mut Task, next: TaskState) {
+        self.remove(task);
+        task.state = next;
+        self.insert(task);
+    }
 }
 impl Domain for Agentic {
     type State = AgenticState;
@@ -179,7 +196,9 @@ impl Domain for Agentic {
                     }
                 }
                 json(&serde_json::to_string(&grant.fixed_arguments).map_err(Error::protocol)?)?;
-                if state.capabilities.contains_key(&grant.id) {
+                if state.capabilities.contains_key(&grant.id)
+                    || state.archived_capabilities.contains_key(&grant.id)
+                {
                     return Err(Error::Conflict);
                 }
                 if state.capabilities.len() >= MAX_CAPABILITIES {
@@ -198,6 +217,10 @@ impl Domain for Agentic {
                     reserved_calls: 0,
                     reserved_units: 0,
                 };
+                state
+                    .deadlines
+                    .grants
+                    .insert((capability.expires_ms, grant.id.clone()));
                 state.capabilities.insert(grant.id, capability);
             }
             Action::Revoke { capability } => {
@@ -227,7 +250,19 @@ impl Domain for Agentic {
                     }
                     return Err(Error::Conflict);
                 }
-                if state.tasks.len() >= MAX_TASKS {
+                if let Some(previous) = state.archived_tasks.get(&id) {
+                    return if previous.matches_submission(
+                        &capability,
+                        &tool,
+                        &arguments_json,
+                        ttl_ms,
+                    )? {
+                        Ok(())
+                    } else {
+                        Err(Error::Conflict)
+                    };
+                }
+                if state.tasks.len() >= MAX_TASKS && state.deadlines.terminal.is_empty() {
                     return Err(Error::Capacity);
                 }
                 if ttl_ms == 0 || ttl_ms > MAX_TASK_TTL_MS {
@@ -257,6 +292,11 @@ impl Domain for Agentic {
                 {
                     return Err(Error::Denied);
                 }
+                let expires_ms = ctx
+                    .now_ms
+                    .checked_add(ttl_ms)
+                    .ok_or(Error::Capacity)?
+                    .min(grant.expires_ms);
                 reserve(grant, registered.definition.units)?;
                 let task = Task {
                     id: id.clone(),
@@ -269,11 +309,7 @@ impl Domain for Agentic {
                     arguments_json,
                     ttl_ms,
                     units: registered.definition.units,
-                    expires_ms: ctx
-                        .now_ms
-                        .checked_add(ttl_ms)
-                        .ok_or(Error::Capacity)?
-                        .min(grant.expires_ms),
+                    expires_ms,
                     attempt: 0,
                     state: if registered.definition.requires_approval {
                         TaskState::AwaitingApproval
@@ -281,6 +317,10 @@ impl Domain for Agentic {
                         TaskState::Queued
                     },
                 };
+                if state.tasks.len() >= MAX_TASKS {
+                    state.archive_first()?;
+                }
+                state.deadlines.insert(&task);
                 state.tasks.insert(id, task);
             }
             Action::Approve { task } => {
@@ -311,7 +351,7 @@ impl Domain for Agentic {
                         .ok_or(Error::NotFound)?,
                     current.units,
                 )?;
-                current.state = TaskState::Cancelled;
+                state.deadlines.change(current, TaskState::Cancelled);
             }
             Action::Claim { task, lease_ms } => {
                 let current = state.tasks.get(&task).ok_or(Error::NotFound)?;
@@ -327,7 +367,7 @@ impl Domain for Agentic {
                     return Err(Error::Conflict);
                 }
                 current.attempt = current.attempt.checked_add(1).ok_or(Error::Capacity)?;
-                current.state = TaskState::Leased {
+                let next = TaskState::Leased {
                     lease: Lease {
                         executor: ctx.actor.into(),
                         attempt: current.attempt,
@@ -338,6 +378,7 @@ impl Domain for Agentic {
                             .min(current.expires_ms),
                     },
                 };
+                state.deadlines.change(current, next);
             }
             Action::Start { task, attempt } => {
                 let current = state.tasks.get(&task).ok_or(Error::NotFound)?;
@@ -366,7 +407,7 @@ impl Domain for Agentic {
             } => {
                 let current = state.tasks.get_mut(&task).ok_or(Error::NotFound)?;
                 leased(current, ctx, attempt, true)?;
-                finish(current, receipt)?;
+                state.deadlines.change(current, finished(receipt)?);
             }
             Action::Uncertain {
                 task,
@@ -385,7 +426,9 @@ impl Domain for Agentic {
                     }
                     _ => return Err(Error::Denied),
                 };
-                current.state = TaskState::Uncertain { lease, reason };
+                state
+                    .deadlines
+                    .change(current, TaskState::Uncertain { lease, reason });
             }
             Action::Resolve { task, outcome } => {
                 let current = state.tasks.get(&task).ok_or(Error::NotFound)?;
@@ -397,7 +440,7 @@ impl Domain for Agentic {
                     active(state, current, ctx)?;
                 }
                 let current = state.tasks.get_mut(&task).ok_or(Error::NotFound)?;
-                match outcome {
+                let next = match outcome {
                     Resolution::Retry => {
                         reserve(
                             state
@@ -406,51 +449,14 @@ impl Domain for Agentic {
                                 .ok_or(Error::NotFound)?,
                             current.units,
                         )?;
-                        current.state = TaskState::Queued;
+                        TaskState::Queued
                     }
-                    Resolution::Cancel => current.state = TaskState::Cancelled,
-                    Resolution::Record { receipt } => finish(current, receipt)?,
-                }
+                    Resolution::Cancel => TaskState::Cancelled,
+                    Resolution::Record { receipt } => finished(receipt)?,
+                };
+                state.deadlines.change(current, next);
             }
-            Action::Tick => {
-                for task in state.tasks.values_mut() {
-                    match &task.state {
-                        TaskState::AwaitingApproval | TaskState::Queued
-                            if ctx.now_ms >= task.expires_ms =>
-                        {
-                            release(
-                                state
-                                    .capabilities
-                                    .get_mut(&task.capability)
-                                    .ok_or(Error::NotFound)?,
-                                task.units,
-                            )?;
-                            task.state = TaskState::Expired;
-                        }
-                        TaskState::Leased { lease } if ctx.now_ms >= lease.expires_ms => {
-                            if ctx.now_ms >= task.expires_ms {
-                                release(
-                                    state
-                                        .capabilities
-                                        .get_mut(&task.capability)
-                                        .ok_or(Error::NotFound)?,
-                                    task.units,
-                                )?;
-                                task.state = TaskState::Expired;
-                            } else {
-                                task.state = TaskState::Queued;
-                            }
-                        }
-                        TaskState::Running { lease } if ctx.now_ms >= lease.expires_ms => {
-                            task.state = TaskState::Uncertain {
-                                lease: lease.clone(),
-                                reason: "execution lease expired".into(),
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-            }
+            Action::Tick => state.tick(ctx.now_ms)?,
         }
         Ok(())
     }
@@ -465,7 +471,7 @@ pub struct UsageRecord {
     pub owner: String,
     pub tool: ToolId,
     pub calls: u64,
-    pub units: u64,
+    pub units: u128,
 }
 
 /// Deterministic settlement view over receipted tasks: a task that reached
@@ -473,7 +479,16 @@ pub struct UsageRecord {
 /// expired, or unresolved tasks consumed nothing. Records sort by
 /// `(owner, tool)` so settlement inputs are byte-stable across replicas.
 pub fn usage_report(state: &AgenticState) -> Vec<UsageRecord> {
-    let mut usage: BTreeMap<(String, ToolId), (u64, u64)> = BTreeMap::new();
+    let mut usage: BTreeMap<(String, ToolId), (u64, u128)> = BTreeMap::new();
+    for task in state.archived_tasks.values() {
+        if matches!(task.outcome, Outcome::Succeeded | Outcome::Failed) {
+            let entry = usage
+                .entry((task.owner.clone(), task.tool.clone()))
+                .or_default();
+            entry.0 += 1;
+            entry.1 += u128::from(task.units);
+        }
+    }
     for task in state.tasks.values() {
         if !matches!(
             task.state,
@@ -485,7 +500,7 @@ pub fn usage_report(state: &AgenticState) -> Vec<UsageRecord> {
             .entry((task.owner.clone(), task.tool.clone()))
             .or_default();
         entry.0 += 1;
-        entry.1 += task.units;
+        entry.1 += u128::from(task.units);
     }
     usage
         .into_iter()
@@ -767,6 +782,32 @@ mod tests {
             state.capabilities[&CapabilityId("second".into())].reserved_calls,
             0
         );
+        let usage = usage_report(&state);
+        let old_task = state.tasks[&task].clone();
+        let old_grant = state.capabilities[&capability].clone();
+        apply(&mut state, "owner", 10101, Action::Tick)?;
+        assert!(state.tasks.is_empty());
+        assert_eq!(
+            state.archived_tasks[&task],
+            ArchivedTask::try_from(&old_task)?
+        );
+        assert_eq!(
+            state.archived_capabilities[&capability],
+            ArchivedCapability::try_from(&old_grant)?
+        );
+        assert_eq!(state.archived_capabilities[&capability].used_calls, 2);
+        assert_eq!(usage_report(&state), usage);
+        assert!(matches!(
+            apply(
+                &mut state,
+                "owner",
+                10102,
+                Action::Grant {
+                    grant: old_grant.grant
+                }
+            ),
+            Err(Error::Conflict)
+        ));
         Ok(())
     }
 

@@ -6,10 +6,34 @@ use crate::{
     governance::State,
     journal::{Acceptance, Exchange, Request},
 };
-use std::{collections::BTreeMap, path::Path, sync::Arc};
+pub use network::consensus_payload_bytes;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+    sync::Arc,
+};
 
 pub use journal::consensus::{Applied, Peer, Replicated, Store, TypeConfig};
 pub type Raft = openraft::Raft<TypeConfig>;
+
+fn raft_config() -> Result<openraft::Config> {
+    openraft::Config {
+        heartbeat_interval: 500,
+        election_timeout_min: 1500,
+        election_timeout_max: 3000,
+        snapshot_policy: openraft::SnapshotPolicy::LogsSinceLast(256),
+        max_in_snapshot_log_to_keep: 64,
+        max_payload_entries: 16,
+        // OpenRaft uses this deadline for every chunk, including the final
+        // acknowledgement after the store verifies and persists the audit.
+        install_snapshot_timeout: network::INSTALL_RPC_MS,
+        snapshot_max_chunk_size: network::SNAPSHOT_CHUNK as u64,
+        ..Default::default()
+    }
+    .validate()
+    .map_err(err)
+}
+
 pub struct Cluster<D: Domain> {
     replay_cache: identity::mcp_envelope::ReplayCache,
     submissions: tokio::sync::Mutex<()>,
@@ -17,6 +41,7 @@ pub struct Cluster<D: Domain> {
     pub store: Store<D>,
     pub node: Arc<Node>,
     pub peers: BTreeMap<u64, Peer>,
+    seeds: Option<BTreeMap<u64, Peer>>,
     pub id: u64,
     pub cluster: String,
     pub identity: (
@@ -36,6 +61,32 @@ impl<D: Domain> Cluster<D> {
             crate::trust::TrustView,
         ),
     ) -> Result<Arc<Self>> {
+        Self::start_with_seeds(id, node, path, genesis, peers, identity, None).await
+    }
+
+    /// Additional pretrusted voters are used only while bootstrapping a fresh learner.
+    pub async fn start_with_seeds(
+        id: u64,
+        node: Arc<Node>,
+        path: &Path,
+        genesis: State<D>,
+        peers: BTreeMap<u64, Peer>,
+        identity: (
+            Arc<tokio::sync::Mutex<crate::trust::TrustLog>>,
+            crate::trust::TrustView,
+        ),
+        seeds: Option<BTreeMap<u64, Peer>>,
+    ) -> Result<Arc<Self>> {
+        if let Some(active) = &seeds {
+            crate::governance::validate_consensus_members(active)?;
+            if peers.contains_key(&id)
+                || active
+                    .iter()
+                    .any(|(i, p)| (*i == id) != (p.peer == node.peer_id().to_string()))
+            {
+                return Err(Error::Denied);
+            }
+        }
         crate::governance::validate_consensus_members(&peers)?;
         if id == 0
             || peers
@@ -45,20 +96,19 @@ impl<D: Domain> Cluster<D> {
             return Err(Error::Denied);
         }
         let genesis = Self::genesis(genesis, &peers)?;
-        let store = Store::open_with_namespace(path, genesis, node.namespace().clone())?;
-        let cluster = store.cluster_id().await;
-        let config = openraft::Config {
-            heartbeat_interval: 500,
-            election_timeout_min: 1500,
-            election_timeout_max: 3000,
-            snapshot_policy: openraft::SnapshotPolicy::LogsSinceLast(256),
-            max_in_snapshot_log_to_keep: 64,
-            max_payload_entries: 16,
-            snapshot_max_chunk_size: 16384,
-            ..Default::default()
+        let store =
+            Store::open_with_log(path, genesis, node.namespace().clone(), identity.0.clone())
+                .await?;
+        let persisted = store.state().await.core;
+        if persisted
+            .consensus_members
+            .iter()
+            .any(|(i, p)| (*i == id) != (p.peer == node.peer_id().to_string()))
+        {
+            return Err(Error::Denied);
         }
-        .validate()
-        .map_err(err)?;
+        let cluster = store.cluster_id().await;
+        let config = raft_config()?;
         let network = network::Network {
             node: node.clone(),
             cluster: cluster.clone(),
@@ -73,6 +123,7 @@ impl<D: Domain> Cluster<D> {
             store,
             node,
             peers,
+            seeds,
             id,
             cluster,
             identity,
@@ -88,8 +139,49 @@ impl<D: Domain> Cluster<D> {
         state.consensus_members = peers.clone();
         Ok(state)
     }
+    /// Effective Raft voters, including both sets during joint consensus.
+    pub fn voters(&self) -> BTreeMap<u64, Peer> {
+        Self::voter_map(self.raft.metrics().borrow().membership_config.membership())
+    }
+
+    fn voter_map(members: &openraft::Membership<u64, Peer>) -> BTreeMap<u64, Peer> {
+        members
+            .voter_ids()
+            .filter_map(|id| members.get_node(&id).cloned().map(|peer| (id, peer)))
+            .collect()
+    }
+
+    /// A fresh replica may be replaying historical voter sets that no longer
+    /// include any active voter. Use pinned seeds until its own admission.
+    async fn bootstrap_for(
+        &self,
+        members: &openraft::Membership<u64, Peer>,
+    ) -> Option<&BTreeMap<u64, Peer>> {
+        if members.get_node(&self.id).is_some() {
+            return None;
+        }
+        if let Some(seeds) = &self.seeds {
+            let state = self.store.state().await;
+            return (!state.retired_consensus_ids.contains(&self.id)).then_some(seeds);
+        }
+        members.get_joint_config().is_empty().then_some(&self.peers)
+    }
+
+    /// Identity history may come from pinned bootstrap peers or current voters only.
+    pub async fn identity_voters(&self) -> BTreeMap<u64, Peer> {
+        let metrics = self.raft.metrics().borrow().membership_config.clone();
+        let members = metrics.membership();
+        match self.bootstrap_for(members).await {
+            Some(seeds) => seeds.clone(),
+            None => Self::voter_map(members),
+        }
+    }
+
     /// Bootstrap is explicit, once, on the chosen initial node. Restarts never reinitialize.
     pub async fn initialize(&self) -> Result<()> {
+        if !self.peers.contains_key(&self.id) {
+            return Err(Error::Denied);
+        }
         self.raft.initialize(self.peers.clone()).await.map_err(err)
     }
     pub async fn execute(
@@ -227,25 +319,92 @@ impl<D: Domain> Cluster<D> {
 
     pub(crate) async fn accepts(&self, id: u64, peer: crate::PeerId) -> bool {
         let actual = peer.to_string();
-        // Keep current voters authorized until joint consensus has committed removal.
-        if self
-            .raft
-            .metrics()
-            .borrow()
-            .membership_config
-            .membership()
-            .get_node(&id)
-            .is_some_and(|p| p.peer == actual)
-        {
-            return true;
+        let metrics = self.raft.metrics().borrow().membership_config.clone();
+        let members = metrics.membership();
+        if let Some(seeds) = self.bootstrap_for(members).await {
+            return seeds.get(&id).is_some_and(|p| p.peer == actual);
         }
-        self.store
-            .state()
-            .await
-            .consensus_members
-            .get(&id)
-            .is_some_and(|p| p.peer == actual)
+        members.get_node(&id).is_some_and(|p| p.peer == actual)
     }
+
+    async fn reconcile(&self) -> Result<()> {
+        // Serialize admission and promotion with signed changes, including
+        // cancellations. A learner that is still catching up never holds this lock.
+        let _submission = self.submissions.lock().await;
+        let desired = self.store.state().await.core.consensus_members;
+        let metrics = self.raft.metrics().borrow().clone();
+        let membership = metrics.membership_config.membership();
+        let target: BTreeSet<_> = desired.keys().copied().collect();
+        let active: BTreeSet<_> = membership.voter_ids().collect();
+        let obsolete = membership
+            .learner_ids()
+            .filter(|id| !target.contains(id))
+            .collect::<BTreeSet<_>>();
+        if !obsolete.is_empty() {
+            self.raft
+                .change_membership(openraft::ChangeMembers::RemoveNodes(obsolete), false)
+                .await
+                .map_err(err)?;
+            return Ok(());
+        }
+
+        let mut updates = BTreeMap::new();
+        for (id, peer) in &desired {
+            if let Some(old) = membership.get_node(id) {
+                // SetNodes must never rebind an id to another transport identity.
+                if old.peer != peer.peer {
+                    return Err(Error::Denied);
+                }
+                if old == peer {
+                    continue;
+                }
+            }
+            updates.insert(*id, peer.clone());
+        }
+        if !updates.is_empty() {
+            // New nodes enter as learners. SetNodes also refreshes addresses
+            // for existing peers, which add_learner deliberately ignores.
+            self.raft
+                .change_membership(openraft::ChangeMembers::SetNodes(updates), true)
+                .await
+                .map_err(err)?;
+            return Ok(());
+        }
+        if active == target && membership.get_joint_config().len() == 1 {
+            return Ok(());
+        }
+
+        // A learner entry alone does not imply successful replication. Check
+        // every learner again on each retry and after leadership changes.
+        let Some(barrier) = metrics.membership_config.log_id() else {
+            return Ok(());
+        };
+        let Some(replication) = metrics.replication.as_ref() else {
+            return Ok(());
+        };
+        // Require the membership entry and stay within one replication batch
+        // of the current log head even if admission was pending for a long time.
+        let minimum = barrier.index.max(
+            metrics
+                .last_log_index
+                .unwrap_or_default()
+                .saturating_sub(self.raft.config().max_payload_entries),
+        );
+        if target.difference(&active).any(|id| {
+            replication
+                .get(id)
+                .and_then(Option::as_ref)
+                .is_none_or(|matched| matched.index < minimum)
+        }) {
+            return Ok(());
+        }
+        self.raft
+            .change_membership(target, false)
+            .await
+            .map_err(err)?;
+        Ok(())
+    }
+
     async fn maintain_membership(&self) -> Result<()> {
         let mut tick = tokio::time::interval(std::time::Duration::from_secs(2));
         loop {
@@ -253,41 +412,7 @@ impl<D: Domain> Cluster<D> {
             if self.raft.metrics().borrow().current_leader != Some(self.id) {
                 continue;
             }
-            let desired = self.store.state().await.core.consensus_members;
-            let current = self.raft.metrics().borrow().membership_config.clone();
-            if current
-                .membership()
-                .voter_ids()
-                .collect::<std::collections::BTreeSet<_>>()
-                == desired.keys().copied().collect()
-                && desired
-                    .iter()
-                    .all(|(id, peer)| current.membership().get_node(id) == Some(peer))
-            {
-                continue;
-            }
-            let change = async {
-                for (id, peer) in &desired {
-                    if current.membership().get_node(id) != Some(peer) {
-                        self.raft
-                            .add_learner(*id, peer.clone(), true)
-                            .await
-                            .map_err(err)?;
-                    }
-                }
-                self.raft
-                    .change_membership(
-                        desired
-                            .keys()
-                            .copied()
-                            .collect::<std::collections::BTreeSet<_>>(),
-                        false,
-                    )
-                    .await
-                    .map_err(err)?;
-                Ok::<(), Error>(())
-            };
-            match tokio::time::timeout(std::time::Duration::from_secs(30), change).await {
+            match tokio::time::timeout(std::time::Duration::from_secs(30), self.reconcile()).await {
                 Ok(Ok(())) => {}
                 result => tracing::warn!(?result, "consensus membership reconciliation will retry"),
             }

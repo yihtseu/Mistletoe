@@ -146,7 +146,7 @@ impl<D: Domain> Authority<D> {
                     .0
                     .lock()
                     .await
-                    .history_since(proof.identity.as_ref())?;
+                    .consensus_delta(proof.identity.as_ref())?;
                 let result = cluster
                     .execute(
                         actor,
@@ -219,7 +219,7 @@ impl<D: Domain> Authority<D> {
                         },
                         cluster.node.namespace(),
                     )?;
-                    (command, log.history_since(proof.identity.as_ref())?)
+                    (command, log.consensus_delta(proof.identity.as_ref())?)
                 };
                 let result = cluster
                     .execute(

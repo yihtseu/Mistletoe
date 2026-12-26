@@ -1,12 +1,31 @@
 #![deny(clippy::unwrap_used, clippy::expect_used)]
 
+pub mod adaptive;
+mod arguments;
 pub mod artifact;
 pub mod bridge;
 pub mod config;
+pub mod content;
+pub mod contributions;
+pub mod delegation;
+pub mod directory;
+pub mod discovery;
 pub mod domains;
 pub mod executor;
+mod membership;
+mod page;
+pub mod partitions;
+pub mod reference;
+pub mod replication;
+pub mod resources;
+pub mod scheduler;
 pub mod server;
+pub mod settlement;
+pub mod verification;
 pub mod wire;
+pub mod worker;
+#[cfg(feature = "zkvm")]
+pub mod zkvm;
 
 pub use domains::Domains;
 pub use protocol::{Error, Result};

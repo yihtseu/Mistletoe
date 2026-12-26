@@ -1,3 +1,5 @@
+mod wal;
+pub const MAX_RAFT_SNAPSHOT: usize = 64 * 1024 * 1024;
 mod store;
 use crate::journal::SignedCommand;
 use serde::{Deserialize, Serialize};

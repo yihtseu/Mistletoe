@@ -1,19 +1,18 @@
 //! Live signed research receipts, capability accounting, and governance resolution.
+mod support;
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
-    sync::Arc,
-    time::Duration,
 };
 
 use agentic::{
-    Domains, Error, Result, SERVICE,
+    Error, Result, SERVICE,
     bridge::Bridge,
-    config::{self, BridgeConfig, Manifest, NodeConfig},
+    config::{self, Manifest, NodeConfig},
     domains::DomainsAction,
-    server::Runtime,
+    verification::{Job, verify_export},
 };
-use federation::{GenesisBuilder, Identity, Namespace, RecordBuilder};
+use federation::{GenesisBuilder, Identity, Namespace};
 use protocol::{
     TrustAction,
     agentic::*,
@@ -24,98 +23,9 @@ use protocol::{
     },
 };
 use state::research::{self, ArtifactRecord, Consensus};
-use tokio::{sync::oneshot, task::JoinHandle};
+use support::{Host, append, bridge, snapshot};
 
 const SPEC_MAIN: &str = "def spec : Prop := True\n";
-
-struct Host {
-    config: NodeConfig,
-    runtime: Arc<Runtime>,
-    stop: oneshot::Sender<()>,
-    http: JoinHandle<std::io::Result<()>>,
-}
-impl Host {
-    async fn start(config: NodeConfig) -> Result<Self> {
-        let listener = tokio::net::TcpListener::bind(config.listen).await?;
-        let runtime = Runtime::start(config.clone()).await?;
-        let router = runtime.router();
-        let (stop, stopped) = oneshot::channel();
-        let http = tokio::spawn(async move {
-            axum::serve(listener, router)
-                .with_graceful_shutdown(async {
-                    let _ = stopped.await;
-                })
-                .await
-        });
-        Ok(Self {
-            config,
-            runtime,
-            stop,
-            http,
-        })
-    }
-    async fn close(self) -> Result<NodeConfig> {
-        let _ = self.stop.send(());
-        self.http.await.map_err(Error::protocol)??;
-        let drained = self.runtime.drain().await;
-        let joined = self.runtime.join().await;
-        drained?;
-        joined?;
-        Ok(self.config)
-    }
-}
-
-fn append(
-    manifest: &mut Manifest,
-    owner: &Identity,
-    member: Option<&Identity>,
-    action: TrustAction,
-) -> Result<()> {
-    let mut trust = identity::trust::TrustState::new_with_namespace(
-        &manifest.genesis,
-        &manifest.genesis_pin,
-        manifest.genesis.namespace.clone(),
-    )?;
-    for record in &manifest.records {
-        trust.apply(record)?;
-    }
-    let mut draft = RecordBuilder::new(&trust, action);
-    draft.sign(owner)?;
-    if let Some(key) = member {
-        draft.sign(key)?;
-    }
-    manifest.records.push(draft.finish()?);
-    Ok(())
-}
-
-fn bridge(manifest: &Manifest, key_file: &Path, host: &Host, node_peer: &str) -> Result<Bridge> {
-    Bridge::new(BridgeConfig {
-        manifest: manifest.clone(),
-        key_file: key_file.into(),
-        endpoint: format!("http://{}/mcp", host.config.listen),
-        node_peer: node_peer.into(),
-    })
-}
-
-async fn snapshot(client: &Bridge) -> Result<state::State<Domains>> {
-    let mut last_error = String::new();
-    tokio::time::timeout(Duration::from_secs(20), async {
-        loop {
-            match client.snapshot().await {
-                Ok((response, _)) => return response.state.ok_or(Error::Denied),
-                Err(error) => last_error = error.to_string(),
-            }
-            tokio::time::sleep(Duration::from_millis(40)).await;
-        }
-    })
-    .await
-    .map_err(|error| {
-        Error::protocol(format!(
-            "snapshot {}: {error}: {last_error}",
-            client.config.node_peer
-        ))
-    })?
-}
 
 /// The four enrolled members of the verification fixture. The operator is the
 /// node voter and the only admin; every member signs its own bridge requests.
@@ -284,6 +194,8 @@ async fn boot() -> Result<(Fixture, tempfile::TempDir)> {
             .into(),
     ];
     let host = Host::start(NodeConfig {
+        join_voter: None,
+        resources: Default::default(),
         manifest: manifest.clone(),
         key_file: keys.operator.clone(),
         data_dir: directory.path().join("data"),
@@ -292,6 +204,7 @@ async fn boot() -> Result<(Fixture, tempfile::TempDir)> {
         p2p: Default::default(),
         upstreams: BTreeMap::new(),
         identity_lease_ms: config::default_identity_lease_ms(),
+        identity_quorum_renewal: false,
         replay_member_capacity: config::default_replay_member_capacity(),
     })
     .await?;
@@ -309,7 +222,7 @@ async fn boot() -> Result<(Fixture, tempfile::TempDir)> {
     let admin = fixture.client(Member::Operator)?;
     let author = fixture.client(Member::Author)?;
     let registrar = research::Action::SetResearchVerifier {
-        verifier: VerifierId(fixture.peer(Member::VerifierA).into()),
+        profile: profile(fixture.peer(Member::VerifierA)),
         enabled: true,
     };
     assert!(
@@ -322,7 +235,7 @@ async fn boot() -> Result<(Fixture, tempfile::TempDir)> {
         admin_apply_research(
             &admin,
             research::Action::SetResearchVerifier {
-                verifier: VerifierId(fixture.peer(member).into()),
+                profile: profile(fixture.peer(member)),
                 enabled: true,
             },
         )
@@ -389,15 +302,21 @@ fn artifact(id: &str, content_digest: &str, author: &str) -> ResearchArtifact {
     }
 }
 
+fn profile(verifier: &str) -> VerifierProfile {
+    VerifierProfile {
+        organization: verifier.into(),
+        check: protocol::research::CheckKind::FormalProof,
+        verifier_id: VerifierId(verifier.into()),
+        toolchain_name: "test-verifier".into(),
+        toolchain_version: "fixture".into(),
+        environment_digest: protocol::digest(b"fixture environment"),
+    }
+}
+
 fn outcome(request: &VerifyRequest, verifier: &str, status: VerificationStatus) -> VerifyOutcome {
     VerifyOutcome {
         artifact_id: request.artifact_id.clone(),
-        verifier_profile: VerifierProfile {
-            verifier_id: VerifierId(verifier.into()),
-            toolchain_name: "test-verifier".into(),
-            toolchain_version: "fixture".into(),
-            environment_digest: protocol::digest(b"fixture environment"),
-        },
+        verifier_profile: profile(verifier),
         status,
         evidence_digest: protocol::digest(format!("{verifier}:{status:?}").as_bytes()),
         resource: ResourceUsage {
@@ -416,18 +335,15 @@ fn receipt_from(
 ) -> Result<VerificationReceipt> {
     let outcome = outcome(request, fixture.peer(member), status);
     let key = Identity::load(fixture.keys.key_file(member))?;
-    let mut receipt = VerificationReceipt {
-        artifact_id: outcome.artifact_id,
-        verifier_profile: outcome.verifier_profile,
-        status: outcome.status,
-        evidence_digest: outcome.evidence_digest,
-        executor_public_key: key.public_key().to_bytes(),
-        executor_signature: Vec::new(),
-    };
-    receipt.executor_signature =
-        key.sign(&receipt.signing_bytes(&fixture.manifest.binding(), &request.content_digest)?)?;
-    receipt.validate()?;
-    Ok(receipt)
+    job(request).sign(&fixture.manifest.binding(), &key, outcome)
+}
+
+fn job(request: &VerifyRequest) -> Job {
+    Job {
+        request: request.clone(),
+        task: "verify".into(),
+        result: request.content_digest.clone(),
+    }
 }
 
 async fn register_artifact(client: &Bridge, artifact: &ResearchArtifact) -> Result<()> {
@@ -595,7 +511,7 @@ async fn signed_quorum_reaches_verified_consensus() -> Result<()> {
     admin_apply_research(
         &admin,
         research::Action::SetResearchVerifier {
-            verifier: VerifierId(fixture.peer(Member::Author).into()),
+            profile: profile(fixture.peer(Member::Author)),
             enabled: true,
         },
     )
@@ -622,6 +538,35 @@ async fn signed_quorum_reaches_verified_consensus() -> Result<()> {
         receipt_b
     );
     assert!(verified.resolution.is_none());
+
+    // Save the checkpoint separately from the exported state and evidence.
+    let (export, _) = admin.snapshot().await?;
+    let pin = export.proof.ok_or(Error::Denied)?.state_hash;
+    let exported = export.state.ok_or(Error::Denied)?;
+    let contributions = admin.call("contributions", serde_json::json!({})).await?;
+    assert_eq!(contributions["report"]["state_hash"], pin);
+    let rows = &contributions["report"]["executors"];
+    let a = &rows[fixture.peer(Member::VerifierA)];
+    let b = &rows[fixture.peer(Member::VerifierB)];
+    assert_eq!(a["succeeded_units"], "2");
+    assert_eq!(a["verdicts"]["verified"], 1);
+    assert_eq!(b["verdicts"]["verified"], 1);
+    assert!(b["success_basis_points"].is_null());
+    let mut bundle = admin.export_receipt_bundle(&request.artifact_id.0).await?;
+    let blobs = [Member::VerifierA, Member::VerifierB].map(|member| {
+        let blob = format!("{}:Verified", fixture.peer(member)).into_bytes();
+        (protocol::digest(&blob), blob)
+    });
+    let blobs = BTreeMap::from(blobs);
+    let evidence = |digest: &str| blobs.get(digest).cloned().ok_or(Error::NotFound);
+    let mut check = job(&request);
+    verify_export(&exported, &pin, &check, &bundle, evidence)?;
+    assert!(verify_export(&exported, &pin, &check, &bundle, |_| Ok(b"edited".to_vec())).is_err());
+    assert!(verify_export(&exported, "wrong", &check, &bundle, evidence).is_err());
+    check.result.push('!');
+    assert!(verify_export(&exported, &pin, &check, &bundle, evidence).is_err());
+    bundle["record"]["receipts"] = serde_json::json!({});
+    assert!(verify_export(&exported, &pin, &job(&request), &bundle, evidence).is_err());
     let duplicate = match record_receipt(&verifier_a, &receipt_a).await {
         Ok(_) => return Err(Error::Denied),
         Err(error) => error,

@@ -183,6 +183,8 @@ pub mod agentic {
     pub const MAX_CAPABILITIES: usize = 2048;
     pub const MAX_TASKS: usize = 2048;
     pub const MAX_JSON_BYTES: usize = 16 * 1024;
+    /// Reserved key for a content-addressed task argument descriptor.
+    pub const ARGUMENT_REFERENCE: &str = "$mistletoe.arguments.v1";
     pub const MAX_LEASE_MS: u64 = MAX_TASK_TTL_MS;
     pub const MAX_TASK_TTL_MS: u64 = 24 * 60 * 60 * 1000;
     pub const MAX_GRANT_TTL_MS: u64 = 30 * MAX_TASK_TTL_MS;
@@ -581,7 +583,35 @@ pub mod research {
 
     #[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema, PartialEq, Eq)]
     #[serde(deny_unknown_fields)]
+    pub struct VerificationSubject {
+        pub task_digest: String,
+        pub result_digest: String,
+        pub specification_digest: String,
+        pub policy_digest: String,
+    }
+
+    impl VerificationSubject {
+        pub fn validate(&self) -> super::Result<()> {
+            super::validate_digest(&self.task_digest)?;
+            super::validate_digest(&self.result_digest)?;
+            super::validate_digest(&self.specification_digest)?;
+            super::validate_digest(&self.policy_digest)
+        }
+    }
+
+    #[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema, PartialEq, Eq)]
+    #[serde(rename_all = "snake_case", deny_unknown_fields)]
+    pub enum CheckKind {
+        FormalProof,
+        Reproduction,
+        ModelReview { family: String },
+    }
+
+    #[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema, PartialEq, Eq)]
+    #[serde(deny_unknown_fields)]
     pub struct VerifierProfile {
+        pub organization: String,
+        pub check: CheckKind,
         pub verifier_id: VerifierId,
         pub toolchain_name: String,
         pub toolchain_version: String,
@@ -591,6 +621,7 @@ pub mod research {
     #[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema, PartialEq, Eq)]
     #[serde(deny_unknown_fields)]
     pub struct VerificationReceipt {
+        pub subject: Box<VerificationSubject>,
         pub artifact_id: ArtifactId,
         pub verifier_profile: VerifierProfile,
         pub status: VerificationStatus,
@@ -703,7 +734,7 @@ pub mod research {
             artifact: ResearchArtifact,
         },
         SetResearchVerifier {
-            verifier: VerifierId,
+            profile: VerifierProfile,
             enabled: bool,
         },
         RecordReceipt {
@@ -758,8 +789,19 @@ pub mod research {
     }
 
     impl VerifierProfile {
+        pub fn independent_of(&self, other: &Self) -> bool {
+            self.verifier_id != other.verifier_id
+                && self.organization != other.organization
+                && !(matches!(self.check, CheckKind::ModelReview { .. })
+                    && self.check == other.check)
+        }
+
         pub fn validate(&self) -> super::Result<()> {
             self.verifier_id.validate()?;
+            super::validate_identifier(&self.organization)?;
+            if let CheckKind::ModelReview { family } = &self.check {
+                super::validate_identifier(family)?;
+            }
             super::validate_identifier(&self.toolchain_name)?;
             super::validate_identifier(&self.toolchain_version)?;
             super::validate_digest(&self.environment_digest)
@@ -768,6 +810,7 @@ pub mod research {
 
     impl VerificationReceipt {
         pub fn validate(&self) -> super::Result<()> {
+            self.subject.validate()?;
             self.artifact_id.validate()?;
             self.verifier_profile.validate()?;
             super::validate_digest(&self.evidence_digest)?;
@@ -784,10 +827,11 @@ pub mod research {
             binding: &super::TrustBusinessBinding,
             content_digest: &str,
         ) -> super::Result<Vec<u8>> {
-            let mut bytes = b"mistletoe/research/receipt/v1\0".to_vec();
+            let mut bytes = b"mistletoe/research/receipt/v2\0".to_vec();
             let payload = serde_json::to_vec(&(
                 binding,
                 content_digest,
+                &self.subject,
                 &self.artifact_id,
                 &self.verifier_profile,
                 self.status,
@@ -800,6 +844,13 @@ pub mod research {
     }
 
     impl SoundnessPolicy {
+        pub fn digest(&self) -> super::Result<String> {
+            self.validate()?;
+            Ok(super::digest(
+                &serde_json::to_vec(self).map_err(super::Error::protocol)?,
+            ))
+        }
+
         pub fn validate(&self) -> super::Result<()> {
             if self.timeout_ms == 0 || self.max_memory_bytes == 0 {
                 return Err(super::Error::protocol(
@@ -822,6 +873,27 @@ pub mod research {
     }
 
     impl VerifyRequest {
+        /// Bind the exact task and result bytes supplied by the caller. Check
+        /// the bundle and spec commitments before dispatching or signing.
+        pub fn subject(&self, task: &[u8], result: &[u8]) -> super::Result<VerificationSubject> {
+            self.validate()?;
+            let files = self
+                .sources
+                .iter()
+                .map(|(path, bytes)| (path.as_str(), bytes.as_bytes()));
+            if merkle::root(files.clone()).as_ref() != Some(&self.content_digest)
+                || merkle::prefixed_root("spec", files).as_ref() != Some(&self.specification_digest)
+            {
+                return Err(super::Error::Denied);
+            }
+            Ok(VerificationSubject {
+                task_digest: super::digest(task),
+                result_digest: super::digest(result),
+                specification_digest: self.specification_digest.clone(),
+                policy_digest: self.policy.digest()?,
+            })
+        }
+
         pub fn validate(&self) -> super::Result<()> {
             self.artifact_id.validate()?;
             super::validate_digest(&self.content_digest)?;
@@ -988,6 +1060,8 @@ pub mod research {
 
         fn verifier() -> VerifierProfile {
             VerifierProfile {
+                organization: "test".into(),
+                check: CheckKind::FormalProof,
                 verifier_id: VerifierId("verifier-a".into()),
                 toolchain_name: "lean".into(),
                 toolchain_version: "4.9.0".into(),
@@ -1056,6 +1130,12 @@ pub mod research {
             let verifier = verifier();
             verifier.validate().unwrap();
             let receipt = VerificationReceipt {
+                subject: Box::new(VerificationSubject {
+                    task_digest: digest(),
+                    result_digest: digest(),
+                    specification_digest: digest(),
+                    policy_digest: policy().digest().unwrap(),
+                }),
                 artifact_id: ArtifactId("artifact-a".into()),
                 verifier_profile: verifier.clone(),
                 status: VerificationStatus::Verified,

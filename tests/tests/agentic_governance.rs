@@ -226,10 +226,11 @@ fn signed_governance_drives_the_delegated_task_lifecycle_across_a_journal_reopen
         agentic::Action::Tick,
     )
     .unwrap();
-    assert!(matches!(
-        journal.state().domain.tasks[&second].state,
-        agentic::TaskState::Expired
-    ));
+    assert!(!journal.state().domain.tasks.contains_key(&second));
+    assert_eq!(
+        journal.state().domain.archived_tasks[&second].outcome,
+        state::agentic::Outcome::Expired
+    );
     assert_eq!(
         journal.state().domain.capabilities[&capability].reserved_calls,
         0

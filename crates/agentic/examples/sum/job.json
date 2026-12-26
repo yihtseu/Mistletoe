@@ -1,0 +1,20 @@
+{
+  "task": "sum",
+  "result": "12",
+  "request": {
+    "artifact_id": "sum",
+    "content_digest": "0e2da372773bac93f8a6a0b513b620ff4df9c725518a39aa94d0a0b18f4520a2",
+    "specification_digest": "43710696f39a9fb54bb908273c3e828817149a5cff521bedf6c3cd657049f980",
+    "sources": {
+      "numbers": "5 7",
+      "spec/operation": "sum"
+    },
+    "policy": {
+      "reject_unproven_stubs": true,
+      "reject_undeclared_axioms": true,
+      "reject_specification_drift": true,
+      "timeout_ms": 120000,
+      "max_memory_bytes": 2147483648
+    }
+  }
+}

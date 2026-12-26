@@ -1,8 +1,8 @@
+mod support;
 use agentic::{
-    Domains, Error, Result, SERVICE,
+    Error, Result, SERVICE,
     bridge::{Bridge, ClaimAuthorshipInput},
-    config::{self, BridgeConfig, Manifest, NodeConfig, Upstream},
-    server::Runtime,
+    config::{self, Manifest, NodeConfig, Upstream},
 };
 use axum::{
     Json, Router,
@@ -16,102 +16,20 @@ use protocol::{TrustAction, agentic::*};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    path::Path,
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
     },
     time::Duration,
 };
-use tokio::{io::AsyncWriteExt, sync::oneshot, task::JoinHandle};
+use support::{Host, append, bridge, snapshot};
+use tokio::{
+    io::AsyncWriteExt,
+    sync::{Notify, oneshot},
+};
 
 const MEMBER_QUOTA: usize = 3;
 
-struct Host {
-    config: NodeConfig,
-    runtime: Arc<Runtime>,
-    stop: oneshot::Sender<()>,
-    http: JoinHandle<std::io::Result<()>>,
-}
-impl Host {
-    async fn start(config: NodeConfig) -> Result<Self> {
-        let listener = tokio::net::TcpListener::bind(config.listen).await?;
-        let runtime = Runtime::start(config.clone()).await?;
-        let router = runtime.router();
-        let (stop, stopped) = oneshot::channel();
-        let http = tokio::spawn(async move {
-            axum::serve(listener, router)
-                .with_graceful_shutdown(async {
-                    let _ = stopped.await;
-                })
-                .await
-        });
-        Ok(Self {
-            config,
-            runtime,
-            stop,
-            http,
-        })
-    }
-    async fn close(self) -> Result<NodeConfig> {
-        let _ = self.stop.send(());
-        self.http.await.map_err(Error::protocol)??;
-        let drained = self.runtime.drain().await;
-        let joined = self.runtime.join().await;
-        drained?;
-        joined?;
-        Ok(self.config)
-    }
-}
-fn append(
-    manifest: &mut Manifest,
-    owner: &Identity,
-    member: Option<&Identity>,
-    action: TrustAction,
-) -> Result<()> {
-    let mut trust = identity::trust::TrustState::new_with_namespace(
-        &manifest.genesis,
-        &manifest.genesis_pin,
-        manifest.genesis.namespace.clone(),
-    )?;
-    for record in &manifest.records {
-        trust.apply(record)?;
-    }
-    let mut draft = RecordBuilder::new(&trust, action);
-    draft.sign(owner)?;
-    if let Some(key) = member {
-        draft.sign(key)?;
-    }
-    manifest.records.push(draft.finish()?);
-    Ok(())
-}
-fn bridge(manifest: &Manifest, key_file: &Path, host: &Host, peer: &Identity) -> Result<Bridge> {
-    Bridge::new(BridgeConfig {
-        manifest: manifest.clone(),
-        key_file: key_file.into(),
-        endpoint: format!("http://{}/mcp", host.config.listen),
-        node_peer: peer.peer_id().to_string(),
-    })
-}
-async fn snapshot(client: &Bridge) -> Result<state::State<Domains>> {
-    let mut last_error = String::new();
-    tokio::time::timeout(Duration::from_secs(20), async {
-        loop {
-            match client.snapshot().await {
-                Ok((response, _)) => return response.state.ok_or(Error::Denied),
-                Err(error) => last_error = error.to_string(),
-            }
-            tokio::time::sleep(Duration::from_millis(40)).await;
-        }
-    })
-    .await
-    .map_err(|error| {
-        Error::protocol(format!(
-            "snapshot {}: {error}: {last_error}",
-            client.config.node_peer
-        ))
-    })?
-}
 async fn settled(client: &Bridge, id: &TaskId) -> Result<TaskState> {
     let mut last_state = None;
     tokio::time::timeout(Duration::from_secs(20), async {
@@ -137,8 +55,15 @@ async fn settled(client: &Bridge, id: &TaskId) -> Result<TaskState> {
     .await
     .map_err(|error| Error::protocol(format!("task {}: {error}: {last_state:?}", id.0)))?
 }
+#[derive(Default)]
+struct UpstreamProbe {
+    calls: AtomicUsize,
+    started: Notify,
+    release: Notify,
+}
+
 async fn upstream(
-    State(calls): State<Arc<AtomicUsize>>,
+    State(probe): State<Arc<UpstreamProbe>>,
     headers: HeaderMap,
     Json(request): Json<Value>,
 ) -> axum::response::Response {
@@ -157,7 +82,10 @@ async fn upstream(
     {
         return StatusCode::BAD_REQUEST.into_response();
     }
-    calls.fetch_add(1, Ordering::SeqCst);
+    if probe.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+        probe.started.notify_one();
+        probe.release.notified().await;
+    }
     if request["params"]["arguments"]["interrupt"] == true {
         return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({}))).into_response();
     }
@@ -258,10 +186,10 @@ async fn three_voters_local_agent_and_external_mcp_preserve_authorization_and_re
     }
     let upstream_socket = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let url = format!("http://{}/mcp", upstream_socket.local_addr()?);
-    let calls = Arc::new(AtomicUsize::new(0));
+    let probe = Arc::new(UpstreamProbe::default());
     let upstream_router = Router::new()
         .route("/mcp", post(upstream))
-        .with_state(calls.clone());
+        .with_state(probe.clone());
     let (upstream_stop, upstream_stopped) = oneshot::channel();
     let external = tokio::spawn(async move {
         axum::serve(upstream_socket, upstream_router)
@@ -294,6 +222,8 @@ async fn three_voters_local_agent_and_external_mcp_preserve_authorization_and_re
         ];
         hosts.push(
             Host::start(NodeConfig {
+                join_voter: None,
+                resources: Default::default(),
                 manifest: manifest.clone(),
                 key_file: key_file.clone(),
                 data_dir: directory.path().join(format!("data-{index}")),
@@ -319,6 +249,7 @@ async fn three_voters_local_agent_and_external_mcp_preserve_authorization_and_re
                     )])
                 },
                 identity_lease_ms: config::default_identity_lease_ms(),
+                identity_quorum_renewal: false,
                 replay_member_capacity: config::default_replay_member_capacity(),
             })
             .await?,
@@ -331,10 +262,30 @@ async fn three_voters_local_agent_and_external_mcp_preserve_authorization_and_re
         .ok_or(Error::Denied)?
         .initialize()
         .await?;
-    let owner = bridge(&manifest, &key_paths[0], &hosts[0], &keys[0])?;
-    let agent_client = bridge(&manifest, &agent_path, &hosts[1], &keys[1])?;
-    let missing = bridge(&manifest, &agent_path, &hosts[0], &keys[0])?;
-    let excluded = bridge(&manifest, &agent_path, &hosts[2], &keys[2])?;
+    let owner = bridge(
+        &manifest,
+        &key_paths[0],
+        &hosts[0],
+        &keys[0].peer_id().to_string(),
+    )?;
+    let agent_client = bridge(
+        &manifest,
+        &agent_path,
+        &hosts[1],
+        &keys[1].peer_id().to_string(),
+    )?;
+    let missing = bridge(
+        &manifest,
+        &agent_path,
+        &hosts[0],
+        &keys[0].peer_id().to_string(),
+    )?;
+    let excluded = bridge(
+        &manifest,
+        &agent_path,
+        &hosts[2],
+        &keys[2].peer_id().to_string(),
+    )?;
     snapshot(&owner).await?;
     snapshot(&agent_client).await?;
     assert_eq!(
@@ -424,7 +375,12 @@ async fn three_voters_local_agent_and_external_mcp_preserve_authorization_and_re
         snapshot(&owner).await?.domain.agentic.tasks[&first].state,
         TaskState::Queued
     ));
-    let executor = bridge(&manifest, &key_paths[1], &hosts[1], &keys[1])?;
+    let executor = bridge(
+        &manifest,
+        &key_paths[1],
+        &hosts[1],
+        &keys[1].peer_id().to_string(),
+    )?;
     executor
         .apply(Action::Claim {
             task: first.clone(),
@@ -435,11 +391,50 @@ async fn three_voters_local_agent_and_external_mcp_preserve_authorization_and_re
     let restart_claimed = claimed.close().await?;
     tokio::time::sleep(Duration::from_millis(1_100)).await;
     hosts.insert(1, Host::start(restart_claimed).await?);
-    let owner_at_executor = bridge(&manifest, &key_paths[0], &hosts[1], &keys[1])?;
-    let (outcome, result) = tokio::try_join!(
-        owner_at_executor.call("task_execute", json!({"task":first})),
-        settled(&agent_client, &first)
+    let owner_at_executor = bridge(
+        &manifest,
+        &key_paths[0],
+        &hosts[1],
+        &keys[1].peer_id().to_string(),
     )?;
+    // Wait for the restarted voter to serve a consistent read before writes.
+    snapshot(&agent_client).await?;
+    agent_client.apply(submit("uncertain", true)).await?;
+    let uncertain = task_id(&agent.peer_id().to_string(), "uncertain");
+    owner
+        .apply(Action::Approve {
+            task: uncertain.clone(),
+        })
+        .await?;
+    // Keep the first upstream request open until another task on this same
+    // executor settles. A duplicate of the first must wait for its receipt.
+    let (outcome, duplicate) = tokio::time::timeout(Duration::from_secs(40), async {
+        tokio::try_join!(
+            owner_at_executor.call("task_execute", json!({"task":first})),
+            async {
+                probe.started.notified().await;
+                let (duplicate, ()) = tokio::try_join!(
+                    agent_client.call("task_execute", json!({"task":first})),
+                    async {
+                        agent_client
+                            .call("task_execute", json!({"task":uncertain}))
+                            .await?;
+                        assert!(matches!(
+                            settled(&agent_client, &uncertain).await?,
+                            TaskState::Uncertain { .. }
+                        ));
+                        probe.release.notify_one();
+                        Ok::<_, Error>(())
+                    }
+                )?;
+                Ok(duplicate)
+            }
+        )
+    })
+    .await
+    .map_err(Error::protocol)??;
+    assert_eq!(outcome["operation_id"], duplicate["operation_id"]);
+    let result = settled(&agent_client, &first).await?;
     let TaskState::Succeeded { receipt } = result else {
         return Err(Error::Denied);
     };
@@ -451,26 +446,19 @@ async fn three_voters_local_agent_and_external_mcp_preserve_authorization_and_re
     );
     assert_eq!(outcome["operation_id"], format!("{}-2", first.0));
     assert_eq!(
+        outcome["logical_operation_id"],
+        federation::workers::binding_operation_id(&manifest.binding(), &first)?
+    );
+    assert_eq!(
         params["_meta"],
         json!({
             "operation_id": outcome["operation_id"], "attempt": 2, "task_id": first,
+            "logical_operation_id": outcome["logical_operation_id"],
             "actor": agent.peer_id().to_string(), "owner": keys[0].peer_id().to_string(),
             "caller": keys[0].peer_id().to_string()
         })
     );
-    assert_eq!(calls.load(Ordering::SeqCst), 1);
-    agent_client.apply(submit("uncertain", true)).await?;
-    let uncertain = task_id(&agent.peer_id().to_string(), "uncertain");
-    owner
-        .apply(Action::Approve {
-            task: uncertain.clone(),
-        })
-        .await?;
-    let (_, result) = tokio::try_join!(
-        agent_client.call("task_execute", json!({"task":uncertain})),
-        settled(&agent_client, &uncertain)
-    )?;
-    assert!(matches!(result, TaskState::Uncertain { .. }));
+    assert_eq!(probe.calls.load(Ordering::SeqCst), 2);
     let second = hosts.remove(1);
     let restart = second.close().await?;
     let restarted = Host::start(restart).await?;
@@ -480,7 +468,7 @@ async fn three_voters_local_agent_and_external_mcp_preserve_authorization_and_re
         .call("task_execute", json!({"task":uncertain}))
         .await?;
     assert_eq!(reconciled["operation_id"], format!("{}-1", uncertain.0));
-    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(probe.calls.load(Ordering::SeqCst), 2);
     owner
         .apply(Action::Resolve {
             task: uncertain.clone(),
@@ -514,11 +502,12 @@ async fn three_voters_local_agent_and_external_mcp_preserve_authorization_and_re
     recovered_config.identity_lease_ms = config::default_identity_lease_ms();
     hosts.insert(1, Host::start(recovered_config).await?);
     let running = snapshot(&owner).await?;
+    snapshot(&executor).await?;
     assert!(matches!(
         running.domain.agentic.tasks[&saved_task].state,
         TaskState::Running { .. }
     ));
-    assert_eq!(calls.load(Ordering::SeqCst), 3);
+    assert_eq!(probe.calls.load(Ordering::SeqCst), 3);
     executor
         .apply(Action::Uncertain {
             task: saved_task.clone(),
@@ -543,7 +532,7 @@ async fn three_voters_local_agent_and_external_mcp_preserve_authorization_and_re
         snapshot(&owner).await?.domain.agentic.tasks[&saved_task].state,
         TaskState::Succeeded { .. }
     ));
-    assert_eq!(calls.load(Ordering::SeqCst), 3);
+    assert_eq!(probe.calls.load(Ordering::SeqCst), 3);
     let mut short = submit("short", false);
     if let Action::Submit { ttl_ms, .. } = &mut short {
         *ttl_ms = 20_000;
@@ -567,7 +556,7 @@ async fn three_voters_local_agent_and_external_mcp_preserve_authorization_and_re
         snapshot(&owner).await?.domain.agentic.tasks[&short_id].state,
         TaskState::Queued
     ));
-    assert_eq!(calls.load(Ordering::SeqCst), 3);
+    assert_eq!(probe.calls.load(Ordering::SeqCst), 3);
     owner.apply(Action::Cancel { task: short_id }).await?;
     owner
         .apply(Action::Revoke {
@@ -724,7 +713,12 @@ async fn three_voters_local_agent_and_external_mcp_preserve_authorization_and_re
             serde_json::to_value(&record).map_err(Error::protocol)?,
         )
         .await?;
-    let host_admin = bridge(&manifest, &key_paths[2], &hosts[2], &keys[2])?;
+    let host_admin = bridge(
+        &manifest,
+        &key_paths[2],
+        &hosts[2],
+        &keys[2].peer_id().to_string(),
+    )?;
     assert!(
         host_admin
             .call(
@@ -753,7 +747,12 @@ async fn three_voters_local_agent_and_external_mcp_preserve_authorization_and_re
         Err(error) => error,
     };
     assert!(quota_error.to_string().contains("429"));
-    let isolated_owner = bridge(&manifest, &key_paths[0], &hosts[2], &keys[2])?;
+    let isolated_owner = bridge(
+        &manifest,
+        &key_paths[0],
+        &hosts[2],
+        &keys[2].peer_id().to_string(),
+    )?;
     isolated_owner.rpc("ping", json!({})).await?;
     tokio::time::sleep(Duration::from_millis(10_100)).await;
     assert!(host_admin.rpc("ping", json!({})).await.is_err());
@@ -836,7 +835,12 @@ async fn three_voters_local_agent_and_external_mcp_preserve_authorization_and_re
             .await
             .is_err()
     );
-    let claimant = bridge(&manifest, &agent_path, &hosts[0], &keys[0])?;
+    let claimant = bridge(
+        &manifest,
+        &agent_path,
+        &hosts[0],
+        &keys[0].peer_id().to_string(),
+    )?;
     claimant
         .claim_authorship(ClaimAuthorshipInput {
             artifact: research.artifact_id.0.clone(),

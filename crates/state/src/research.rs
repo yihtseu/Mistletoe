@@ -13,8 +13,8 @@ pub struct Research;
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ResearchState {
     pub artifacts: BTreeMap<ArtifactId, ArtifactRecord>,
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    pub research_verifiers: BTreeSet<VerifierId>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub research_verifiers: BTreeMap<VerifierId, VerifierProfile>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -66,13 +66,24 @@ pub enum Consensus {
 
 pub const RECEIPT_QUORUM: usize = 2;
 
-fn consensus(receipts: &BTreeMap<VerifierId, VerificationReceipt>) -> Consensus {
+fn consensus(record: &ArtifactRecord) -> Consensus {
+    let receipts = &record.receipts;
     let statuses: BTreeSet<_> = receipts.values().map(|receipt| receipt.status).collect();
     if statuses.len() > 1 || statuses.contains(&VerificationStatus::Uncertain) {
         return Consensus::Uncertain;
     }
     if receipts.len() < RECEIPT_QUORUM {
         return Consensus::Unverified;
+    }
+    if !receipts
+        .values()
+        .any(|receipt| match receipt.verifier_profile.check {
+            CheckKind::FormalProof => true,
+            CheckKind::Reproduction => record.artifact.kind != ArtifactKind::ProofModule,
+            CheckKind::ModelReview { .. } => false,
+        })
+    {
+        return Consensus::Uncertain;
     }
     if statuses.contains(&VerificationStatus::Verified) {
         Consensus::Verified
@@ -125,26 +136,29 @@ impl Domain for Research {
                     },
                 );
             }
-            Action::SetResearchVerifier { verifier, enabled } => {
+            Action::SetResearchVerifier { profile, enabled } => {
                 ctx.member()?;
                 if !ctx.core.admins.contains(ctx.actor) {
                     return Err(Error::Denied);
                 }
-                verifier.validate()?;
+                profile.validate()?;
+                let verifier = &profile.verifier_id;
                 if enabled {
                     if !ctx.core.members.contains_key(&verifier.0) {
                         return Err(Error::NotFound);
                     }
-                    state.research_verifiers.insert(verifier);
+                    state.research_verifiers.insert(verifier.clone(), profile);
                 } else {
-                    state.research_verifiers.remove(&verifier);
+                    state.research_verifiers.remove(verifier);
                 }
             }
             Action::RecordReceipt { receipt } => {
                 let (member, _) = ctx.member()?;
                 receipt.validate()?;
                 let verifier = &receipt.verifier_profile.verifier_id;
-                if member != verifier.0 || !state.research_verifiers.contains(verifier) {
+                if member != verifier.0
+                    || state.research_verifiers.get(verifier) != Some(&receipt.verifier_profile)
+                {
                     return Err(Error::Denied);
                 }
                 let record = state
@@ -162,9 +176,19 @@ impl Domain for Research {
                 if record.resolution.is_some() || record.receipts.contains_key(verifier) {
                     return Err(Error::Conflict);
                 }
+                if record.receipts.values().any(|prior| {
+                    prior.subject != receipt.subject
+                        || !prior
+                            .verifier_profile
+                            .independent_of(&receipt.verifier_profile)
+                        || prior.executor_public_key == receipt.executor_public_key
+                        || prior.evidence_digest == receipt.evidence_digest
+                }) {
+                    return Err(Error::Conflict);
+                }
                 verify_receipt(&receipt, ctx.core.binding, &record.artifact, ctx.actor)?;
                 record.receipts.insert(verifier.clone(), receipt);
-                record.consensus = consensus(&record.receipts);
+                record.consensus = consensus(record);
             }
             Action::Resolve {
                 artifact,
@@ -277,19 +301,31 @@ mod tests {
         }
     }
 
+    fn profile(verifier: &str) -> VerifierProfile {
+        VerifierProfile {
+            organization: verifier.into(),
+            check: protocol::research::CheckKind::FormalProof,
+            verifier_id: VerifierId(verifier.into()),
+            toolchain_name: "lean".into(),
+            toolchain_version: "4.9.0".into(),
+            environment_digest: digest(&format!("env-{verifier}")),
+        }
+    }
+
     fn receipt(
         artifact_id: &ArtifactId,
         verifier: &str,
         status: VerificationStatus,
     ) -> VerificationReceipt {
         let mut receipt = VerificationReceipt {
+            subject: Box::new(protocol::research::VerificationSubject {
+                task_digest: digest("task"),
+                result_digest: digest("result"),
+                specification_digest: digest("spec"),
+                policy_digest: digest("policy"),
+            }),
             artifact_id: artifact_id.clone(),
-            verifier_profile: VerifierProfile {
-                verifier_id: VerifierId(verifier.into()),
-                toolchain_name: "lean".into(),
-                toolchain_version: "4.9.0".into(),
-                environment_digest: digest(&format!("env-{verifier}-{status:?}")),
-            },
+            verifier_profile: profile(verifier),
             status,
             evidence_digest: digest(&format!("evidence-{verifier}-{status:?}")),
             executor_public_key: verifier_key(verifier).public_key().to_bytes(),
@@ -309,7 +345,7 @@ mod tests {
         ResearchState {
             research_verifiers: ["verifier-a", "verifier-b"]
                 .into_iter()
-                .map(|id| VerifierId(id.into()))
+                .map(|id| (VerifierId(id.into()), profile(id)))
                 .collect(),
             ..ResearchState::default()
         }
@@ -589,6 +625,35 @@ mod tests {
         )?;
         assert_eq!(state.artifacts[&id].consensus, Consensus::Unverified);
         let second = receipt(&id, "verifier-b", VerificationStatus::Verified);
+        for change in 0..6 {
+            let mut mixed = second.clone();
+            match change {
+                0 => mixed.subject.policy_digest = digest("mixed policy"),
+                1 => mixed.subject.specification_digest = digest("other spec"),
+                2 => mixed.subject.task_digest = digest("substituted task"),
+                3 => mixed.subject.result_digest = digest("another result"),
+                4 => {
+                    mixed.verifier_profile.organization =
+                        first.verifier_profile.organization.clone()
+                }
+                _ => mixed.evidence_digest = first.evidence_digest.clone(),
+            }
+            mixed.executor_signature = verifier_key("verifier-b").sign(
+                &mixed.signing_bytes(&binding(), &state.artifacts[&id].artifact.content_digest)?,
+            )?;
+            assert!(matches!(
+                apply(
+                    &mut state,
+                    &members,
+                    &admins,
+                    "verifier-b",
+                    &mut revision,
+                    Action::RecordReceipt { receipt: mixed }
+                ),
+                Err(Error::Conflict | Error::Denied)
+            ));
+            assert_eq!(state.artifacts[&id].receipts.len(), 1);
+        }
         apply(
             &mut state,
             &members,
@@ -614,6 +679,48 @@ mod tests {
             Err(Error::Conflict)
         ));
         Ok(())
+    }
+
+    #[test]
+    fn independent_reviews_alone_cannot_establish_a_proof() {
+        let artifact = artifact("theorem", Vec::new());
+        let mut record = ArtifactRecord {
+            artifact,
+            registrant: "author".into(),
+            receipts: BTreeMap::new(),
+            consensus: Consensus::Unverified,
+            resolution: None,
+            attribution: None,
+        };
+        for verifier in ["verifier-a", "verifier-b"] {
+            let mut review = receipt(
+                &record.artifact.artifact_id,
+                verifier,
+                VerificationStatus::Verified,
+            );
+            review.verifier_profile.check = CheckKind::ModelReview {
+                family: verifier.into(),
+            };
+            record
+                .receipts
+                .insert(review.verifier_profile.verifier_id.clone(), review);
+        }
+        assert_eq!(consensus(&record), Consensus::Uncertain);
+        let first = VerifierId("verifier-a".into());
+        record
+            .receipts
+            .get_mut(&first)
+            .unwrap()
+            .verifier_profile
+            .check = CheckKind::Reproduction;
+        assert_eq!(consensus(&record), Consensus::Uncertain);
+        record
+            .receipts
+            .get_mut(&first)
+            .unwrap()
+            .verifier_profile
+            .check = CheckKind::FormalProof;
+        assert_eq!(consensus(&record), Consensus::Verified);
     }
 
     #[test]

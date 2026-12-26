@@ -4,7 +4,10 @@ pub use crate::State;
 pub use crate::protocol::digest;
 use crate::{Context, Domain, Error, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ConsensusPeer {
@@ -146,6 +149,27 @@ fn validate_binding(binding: &crate::protocol::TrustBusinessBinding) -> Result<(
         .map_err(|_| Error::Denied)?;
     crate::protocol::validate_digest(&binding.genesis)
 }
+/// Locally derived facts shared between speculative transitions. The private
+/// constructor and full input comparison prevent stale or caller-supplied roles
+/// from being reused across identity histories or business states.
+#[derive(Clone, Debug)]
+pub struct Projection(Arc<ProjectionData>);
+
+#[derive(Debug)]
+struct ProjectionData {
+    checkpoint: protocol::TrustCheckpoint,
+    binding: protocol::TrustBusinessBinding,
+    persisted: BTreeMap<String, Member>,
+    presentation: IdentityPresentation,
+}
+
+impl Projection {
+    fn matches(&self, core: &CoreState, trust: &identity::trust::TrustState) -> bool {
+        self.0.checkpoint == *trust.checkpoint()
+            && self.0.binding == core.identity
+            && self.0.persisted == core.members
+    }
+}
 impl<D: Domain> State<D> {
     pub fn new(binding: crate::protocol::TrustBusinessBinding) -> Result<Self> {
         validate_binding(&binding)?;
@@ -165,48 +189,12 @@ impl<D: Domain> State<D> {
     }
     /// Derive devices and qualifications from the unified identity log; retain only business roles.
     pub fn identity_core(&self, trust: &identity::trust::TrustState) -> Result<CoreState> {
-        let binding = &self.core.identity;
-        if trust.checkpoint().genesis != binding.genesis {
-            return Err(Error::Denied);
-        }
-        let mut core = self.core.clone();
-        core.admins.clear();
-        core.members.clear();
-        for (id, devices) in trust.members() {
-            let clubs = trust.clubs(id);
-            let Some(club) = clubs.first() else {
-                continue;
-            };
-            core.members.insert(
-                id.clone(),
-                Member {
-                    club: club.clone(),
-                    device: devices.first().cloned().unwrap_or_default(),
-                    additional_devices: devices.iter().skip(1).cloned().collect(),
-                    roles: self
-                        .core
-                        .members
-                        .get(id)
-                        .map(|m| m.roles.clone())
-                        .unwrap_or_default()
-                        .into_iter()
-                        .chain(
-                            trust
-                                .chairs()
-                                .get(club)
-                                .filter(|chair| *chair == id)
-                                .map(|_| "president".to_owned()),
-                        )
-                        .collect(),
-                },
-            );
-            for device in devices {
-                if trust.permits(device, &binding.audience, &binding.service, "admin") {
-                    core.admins.insert(device.clone());
-                }
-            }
-        }
-        Ok(core)
+        let presentation = self.identity_presentation(trust)?;
+        Ok(CoreState {
+            admins: presentation.admins,
+            members: presentation.members,
+            ..self.core.clone()
+        })
     }
     pub fn can_read(&self, actor: &str, trust: &identity::trust::TrustState) -> bool {
         let binding = &self.core.identity;
@@ -234,17 +222,49 @@ impl<D: Domain> State<D> {
         action: Action<D>,
         trust: &identity::trust::TrustState,
     ) -> Result<()> {
-        let binding = &self.core.identity;
-        if !self.can_read(actor, trust)
-            || !["write", "admin"]
-                .iter()
-                .any(|p| trust.permits(actor, &binding.audience, &binding.service, p))
+        self.apply_cached(actor, revision, now_ms, action, trust, &mut None)
+    }
+
+    pub fn apply_cached(
+        &mut self,
+        actor: &str,
+        revision: u64,
+        now_ms: u64,
+        action: Action<D>,
+        trust: &identity::trust::TrustState,
+        cache: &mut Option<Projection>,
+    ) -> Result<()> {
+        *self = self.transition_cached(actor, revision, now_ms, action, trust, cache)?;
+        Ok(())
+    }
+
+    /// Build a candidate without modifying the committed state. Cache entries
+    /// describe the input state and can safely survive a rejected candidate.
+    pub fn transition_cached(
+        &self,
+        actor: &str,
+        revision: u64,
+        now_ms: u64,
+        action: Action<D>,
+        trust: &identity::trust::TrustState,
+        cache: &mut Option<Projection>,
+    ) -> Result<Self> {
+        if !self.can_write(actor, trust)
             || revision != self.core.revision
             || now_ms < self.core.clock_ms
         {
             return Err(Error::Denied);
         }
-        let core = self.identity_core(trust)?;
+        let projection = match cache {
+            Some(existing) if existing.matches(&self.core, trust) => existing,
+            slot => slot.insert(Projection(Arc::new(ProjectionData {
+                checkpoint: trust.checkpoint().clone(),
+                binding: self.core.identity.clone(),
+                persisted: self.core.members.clone(),
+                presentation: self.identity_presentation(trust)?,
+            }))),
+        };
+        let core = &projection.0.presentation;
         let admin = core.admins.contains(actor);
         let mut next = self.clone();
         match action {
@@ -254,7 +274,11 @@ impl<D: Domain> State<D> {
                     actor,
                     now_ms,
                     revision,
-                    core: core.view(),
+                    core: crate::CoreView {
+                        binding: &self.core.identity,
+                        members: &core.members,
+                        admins: &core.admins,
+                    },
                     approved: false,
                 },
                 action,
@@ -312,8 +336,7 @@ impl<D: Domain> State<D> {
         }
         next.core.revision = revision.checked_add(1).ok_or(Error::Capacity)?;
         next.core.clock_ms = now_ms;
-        *self = next;
-        Ok(())
+        Ok(next)
     }
 }
 
@@ -329,10 +352,157 @@ impl<D: Domain> State<D> {
         &self,
         trust: &identity::trust::TrustState,
     ) -> Result<IdentityPresentation> {
-        let core = self.identity_core(trust)?;
-        Ok(IdentityPresentation {
-            members: core.members,
-            admins: core.admins,
-        })
+        let binding = &self.core.identity;
+        if trust.checkpoint().genesis != binding.genesis {
+            return Err(Error::Denied);
+        }
+        let mut members = BTreeMap::new();
+        let mut admins = BTreeSet::new();
+        for (id, devices) in trust.members() {
+            let clubs = trust.clubs(id);
+            let Some(club) = clubs.first() else {
+                continue;
+            };
+            members.insert(
+                id.clone(),
+                Member {
+                    club: club.clone(),
+                    device: devices.first().cloned().unwrap_or_default(),
+                    additional_devices: devices.iter().skip(1).cloned().collect(),
+                    roles: self
+                        .core
+                        .members
+                        .get(id)
+                        .map(|m| m.roles.clone())
+                        .unwrap_or_default()
+                        .into_iter()
+                        .chain(
+                            trust
+                                .chairs()
+                                .get(club)
+                                .filter(|chair| *chair == id)
+                                .map(|_| "president".to_owned()),
+                        )
+                        .collect(),
+                },
+            );
+            for device in devices {
+                if trust.permits(device, &binding.audience, &binding.service, "admin") {
+                    admins.insert(device.clone());
+                }
+            }
+        }
+        Ok(IdentityPresentation { members, admins })
+    }
+}
+
+#[cfg(test)]
+mod projection_tests {
+    use super::*;
+    use crate::EmptyDomain;
+    use identity::{
+        Identity,
+        trust::{GenesisBuilder, TrustState, sign_with_namespace},
+    };
+    use protocol::{Namespace, TrustAction, TrustBusinessBinding};
+
+    #[test]
+    fn projection_reuses_verified_facts_across_revisions_and_rechecks_inputs() -> Result<()> {
+        let root = Identity::generate();
+        let actor = root.peer_id().to_string();
+        let ns = Namespace::builtin();
+        let (genesis, pin) = GenesisBuilder::new(ns.clone(), 1)
+            .founder(root.peer_id(), "club", root.public_key())
+            .build()?;
+        let mut trust = TrustState::new(&genesis, &pin)?;
+        let append = |trust: &mut TrustState, action| {
+            let mut record = trust.draft(action);
+            sign_with_namespace(&mut record, &root, &ns)?;
+            trust.apply(&record)
+        };
+        for service in ["a", "b"] {
+            append(
+                &mut trust,
+                TrustAction::RegisterService {
+                    service: service.into(),
+                    club: "club".into(),
+                    audience: actor.clone(),
+                },
+            )?;
+            append(
+                &mut trust,
+                TrustAction::GrantPermission {
+                    id: service.into(),
+                    service: service.into(),
+                    member: actor.clone(),
+                    permission: "write".into(),
+                },
+            )?;
+        }
+        let mut fork = trust.clone();
+        for (branch, service) in [(&mut trust, "a"), (&mut fork, "b")] {
+            append(
+                branch,
+                TrustAction::GrantPermission {
+                    id: "admin".into(),
+                    service: service.into(),
+                    member: actor.clone(),
+                    permission: "admin".into(),
+                },
+            )?;
+        }
+        assert_eq!(trust.checkpoint().sequence, fork.checkpoint().sequence);
+        let mut state = State::<EmptyDomain>::new(TrustBusinessBinding {
+            genesis: pin,
+            namespace: "governance".into(),
+            service: "a".into(),
+            club: "club".into(),
+            audience: actor.clone(),
+        })?;
+        let mut cache = None;
+        let anchor = |id: &str| Action::AnchorDigest {
+            id: id.into(),
+            digest: digest(id.as_bytes()),
+        };
+        let candidate = state.transition_cached(&actor, 0, 1, anchor("one"), &trust, &mut cache)?;
+        assert_eq!(state.revision, 0);
+        let first = cache.clone().unwrap();
+        state.apply(&actor, 0, 1, anchor("one"), &trust)?;
+        assert_eq!(candidate, state);
+        state.apply_cached(
+            &actor,
+            1,
+            2,
+            Action::SetMemberRoles {
+                member: actor.clone(),
+                roles: BTreeSet::from(["reviewer".into()]),
+            },
+            &trust,
+            &mut cache,
+        )?;
+        assert!(Arc::ptr_eq(&first.0, &cache.as_ref().unwrap().0));
+        state.apply_cached(&actor, 2, 3, anchor("two"), &trust, &mut cache)?;
+        let refreshed = cache.as_ref().unwrap();
+        assert!(!Arc::ptr_eq(&first.0, &refreshed.0));
+        assert!(
+            refreshed.0.presentation.members[&actor]
+                .roles
+                .contains("reviewer")
+        );
+        let mut other = state.clone();
+        other.identity.service = "b".into();
+        assert!(
+            other
+                .apply_cached(&actor, 3, 4, anchor("three"), &trust, &mut cache.clone())
+                .is_err()
+        );
+        assert!(
+            state
+                .apply_cached(&actor, 3, 4, anchor("three"), &fork, &mut cache)
+                .is_err()
+        );
+        assert_eq!(state.revision, 3);
+        assert!(!state.digest_anchors.contains_key("three"));
+        Ok(())
     }
 }

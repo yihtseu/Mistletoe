@@ -163,10 +163,15 @@ impl<'a> RecordBuilder<'a> {
                 "identity record has insufficient distinct chair signatures for quorum",
             ));
         }
-        let mut next = self.state.clone();
-        next.apply(&self.record).map_err(|e| Error::protocol(format!(
-            "identity record cannot be applied; check required device signatures, chair quorum, and action inputs: {e}",
-        )))?;
+        // Drafts are created by this builder against the borrowed state.
+        if let Err(error) = self.state.prepare(&self.record.action, &signers) {
+            return Err(match error {
+                Error::Capacity => Error::Capacity,
+                _ => Error::protocol(format!(
+                    "identity record cannot be applied; check required device signatures, chair quorum, and action inputs: {error}",
+                )),
+            });
+        }
         Ok(self.record)
     }
 }

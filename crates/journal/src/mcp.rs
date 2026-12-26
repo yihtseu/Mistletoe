@@ -32,18 +32,10 @@ pub fn tool_request(
 ) -> Result<Request> {
     match tool {
         "application_snapshot" if arguments == serde_json::json!({}) => Ok(Request::Snapshot),
-        "application_submit" => {
-            let Submit { command } = serde_json::from_value(arguments).map_err(Error::protocol)?;
-            Ok(Request::Execute {
-                command: SignedCommand {
-                    payload: command.payload,
-                    public_key: command.public_key,
-                    signature: command.signature,
-                },
-                history: history
-                    .ok_or_else(|| Error::protocol("submit requires identity history"))?,
-            })
-        }
+        "application_submit" => Ok(Request::Execute {
+            command: submit_command(arguments)?,
+            history: history.ok_or_else(|| Error::protocol("submit requires identity history"))?,
+        }),
         _ => Err(Error::protocol(
             "unknown application tool or invalid arguments",
         )),
@@ -55,17 +47,27 @@ pub fn tool_request(
 pub fn request_tool(request: &Request) -> Result<(&'static str, Value)> {
     match request {
         Request::Snapshot => Ok(("application_snapshot", serde_json::json!({}))),
-        Request::Execute { command, .. } => Ok((
-            "application_submit",
-            serde_json::to_value(Submit {
-                command: ToolCommand {
-                    payload: command.payload.clone(),
-                    public_key: command.public_key.clone(),
-                    signature: command.signature.clone(),
-                },
-            })
-            .map_err(Error::protocol)?,
-        )),
+        Request::Execute { command, .. } => Ok(("application_submit", submit_arguments(command)?)),
         Request::Genesis => Err(Error::Denied),
     }
+}
+
+/// Decode only the signed command when the authority supplies its own delta.
+pub fn submit_command(arguments: Value) -> Result<SignedCommand> {
+    let Submit { command } = serde_json::from_value(arguments).map_err(Error::protocol)?;
+    Ok(SignedCommand {
+        payload: command.payload,
+        public_key: command.public_key,
+        signature: command.signature,
+    })
+}
+pub fn submit_arguments(command: &SignedCommand) -> Result<Value> {
+    serde_json::to_value(Submit {
+        command: ToolCommand {
+            payload: command.payload.clone(),
+            public_key: command.public_key.clone(),
+            signature: command.signature.clone(),
+        },
+    })
+    .map_err(Error::protocol)
 }

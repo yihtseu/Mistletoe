@@ -60,6 +60,9 @@ fn workspace_preserves_library_and_execution_boundaries() -> Result<(), Box<dyn 
                         | "tokio"
                         | "anyhow"
                         | "serde"
+                        // Signed routing envelopes and libp2p stream shutdown.
+                        | "serde_json"
+                        | "futures"
                 ),
                 "mistletoe-mcp" => match dep {
                     "mistletoe-node" | "mistletoe-client" => dependency["optional"] == true,

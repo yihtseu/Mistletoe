@@ -90,3 +90,61 @@ fn business_schema_contains_only_service_actions_and_requires_identity_binding()
         .is_err()
     );
 }
+
+#[test]
+fn journal_replays_archived_segments_and_requires_their_complete_chain() {
+    let admin = Identity::generate();
+    let mut ids = support::Identities::new(&[(&admin, "admin", "club")], "admin");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("business");
+    let genesis = ids.genesis::<EmptyDomain>();
+    let open =
+        || Journal::open_with_namespace(&path, genesis.clone(), protocol::Namespace::builtin());
+    let mut journal = open().unwrap();
+    let first = ids.log.state().checkpoint().clone();
+    for i in 1..=33 {
+        if i == 33 {
+            ids.service(&admin, "other", "admin", "write");
+        }
+        ids.run(
+            &mut journal,
+            &admin,
+            i,
+            Action::AnchorDigest {
+                id: format!("report-{i}"),
+                digest: "a".repeat(64),
+            },
+        )
+        .unwrap();
+    }
+    let state = journal.state().clone();
+    let head = journal.head().unwrap();
+    let archive = dir.path().join("business.0.audit");
+    assert!(archive.metadata().unwrap().len() > path.metadata().unwrap().len());
+    let tail: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(
+        tail[0]["identity"],
+        serde_json::to_value(ids.log.history_since(Some(&first)).unwrap()).unwrap()
+    );
+    drop(journal);
+    let mut reopened = open().unwrap();
+    assert_eq!(
+        reopened.identity_checkpoint(),
+        Some(ids.log.state().checkpoint())
+    );
+    assert_eq!(reopened.state(), &state);
+    assert_eq!(reopened.head().unwrap(), head);
+    ids.run(
+        &mut reopened,
+        &admin,
+        34,
+        Action::AnchorDigest {
+            id: "after-restart".into(),
+            digest: "b".repeat(64),
+        },
+    )
+    .unwrap();
+    drop(reopened);
+    std::fs::rename(archive, dir.path().join("missing")).unwrap();
+    assert!(open().is_err());
+}

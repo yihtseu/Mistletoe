@@ -40,7 +40,11 @@ pub async fn execute<D: Domain>(
         genesis,
         Request::Execute {
             command,
-            history: log.history_since(proof.identity.as_ref())?,
+            history: if state.consensus_members.is_empty() {
+                log.history_since(proof.identity.as_ref())?
+            } else {
+                log.consensus_delta(proof.identity.as_ref())?
+            },
         },
         protocol,
     )

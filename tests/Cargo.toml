@@ -16,11 +16,8 @@ consensus = ["authority/consensus"]
 
 [dependencies]
 authority = { workspace = true }
-federation = { workspace = true }
 journal = { workspace = true }
-mcp = { workspace = true }
 node = { workspace = true }
-client = { workspace = true, features = ["documents", "rooms"] }
 identity = { workspace = true }
 state = { workspace = true }
 protocol = { workspace = true }
@@ -28,6 +25,9 @@ protocol = { workspace = true }
 tempfile = { workspace = true }
 
 [dev-dependencies]
+federation = { workspace = true }
+mcp = { workspace = true }
+client = { workspace = true, features = ["documents", "rooms"] }
 multibase = { workspace = true }
 serde_json = { workspace = true }
 futures = { workspace = true }

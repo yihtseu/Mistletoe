@@ -1,11 +1,15 @@
 use crate::{Error, MAX_REQUEST_BYTES, Result, config, server::Runtime, wire};
+use federation::workers::binding_operation_id;
 use protocol::agentic::{Action, Receipt, Task, TaskId, TaskState};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use state::{agentic::AgenticState, governance::Action as Governance};
+use std::time::Duration;
 
 const COMMIT_ATTEMPTS: usize = 3;
-const RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(2);
+const RETRY_DELAY: Duration = Duration::from_secs(2);
+const CONFLICT_RETRIES: u32 = 32;
+const CONFLICT_DELAY: Duration = Duration::from_millis(10);
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SavedExecution {
@@ -64,20 +68,35 @@ impl Runtime {
             _ => false,
         })
     }
+    // Signing binds the current head, so concurrent jobs on this node would
+    // invalidate each other. Take turns for one attempt at a time and leave
+    // upstream calls parallel. Other writers can still move the head, so
+    // conflicts back off separately from transport failures.
     async fn commit(&self, action: Action) -> Result<()> {
-        for attempt in 0..COMMIT_ATTEMPTS {
-            match self
+        let (mut failures, mut conflicts) = (0, 0);
+        loop {
+            let turn = self.commits.lock().await;
+            let result = self
                 .federation
                 .authority()
                 .apply(&self.key, Governance::Domain(action.clone().into()))
-                .await
-            {
-                Err(Error::Conflict) if attempt + 1 < COMMIT_ATTEMPTS => {}
+                .await;
+            drop(turn);
+            match result {
+                Err(Error::Conflict) if conflicts < CONFLICT_RETRIES => {
+                    conflicts += 1;
+                    let jitter = u64::from(uuid::Uuid::new_v4().as_bytes()[0] % 32);
+                    tokio::time::sleep(
+                        CONFLICT_DELAY * conflicts.min(8) + Duration::from_millis(jitter),
+                    )
+                    .await;
+                }
                 Err(error @ (Error::Io(_) | Error::Timeout | Error::Network(_))) => {
+                    failures += 1;
                     match self.recorded(&action).await {
                         Ok(true) => return Ok(()),
                         Ok(false) | Err(Error::Io(_) | Error::Timeout | Error::Network(_))
-                            if attempt + 1 < COMMIT_ATTEMPTS =>
+                            if failures < COMMIT_ATTEMPTS =>
                         {
                             tokio::time::sleep(RETRY_DELAY).await;
                         }
@@ -90,8 +109,54 @@ impl Runtime {
                 result => return result,
             }
         }
-        Err(Error::Conflict)
     }
+    pub(crate) fn executor(&self) -> Executor<'_> {
+        Executor {
+            backend: Backend::Voter(self),
+            peer: self.key.peer_id(),
+            data_dir: &self.config.data_dir,
+            outbox: &self.outbox,
+            upstreams: &self.config.upstreams,
+            policy: &self.config.resources,
+            http: &self.http,
+            manifest: &self.config.manifest,
+        }
+    }
+}
+
+pub(crate) enum Backend<'a> {
+    Voter(&'a Runtime),
+    Member(&'a crate::worker::Worker),
+}
+
+/// Both execution paths share preflight, lease transitions, durable receipts
+/// and upstream idempotency. Only a voter can commit directly to the authority.
+pub(crate) struct Executor<'a> {
+    pub backend: Backend<'a>,
+    pub peer: identity::PeerId,
+    pub data_dir: &'a std::path::Path,
+    pub outbox: &'a std::path::Path,
+    pub upstreams: &'a std::collections::BTreeMap<String, config::Upstream>,
+    pub policy: &'a crate::resources::Policy,
+    pub http: &'a reqwest::Client,
+    pub manifest: &'a config::Manifest,
+}
+
+impl Executor<'_> {
+    async fn state(&self) -> Result<state::State<crate::Domains>> {
+        match self.backend {
+            Backend::Voter(host) => host.current_state(self.peer).await,
+            Backend::Member(worker) => worker.bridge.current().await?.0.state.ok_or(Error::Denied),
+        }
+    }
+
+    async fn commit(&self, action: Action) -> Result<()> {
+        match self.backend {
+            Backend::Voter(host) => host.commit(action).await,
+            Backend::Member(worker) => worker.commit(action).await,
+        }
+    }
+
     fn prepare(
         &self,
         task: &Task,
@@ -102,12 +167,11 @@ impl Runtime {
         if !registered
             .definition
             .executors
-            .contains(&self.key.peer_id().to_string())
+            .contains(&self.peer.to_string())
         {
             return Err(Error::protocol("this node is not a permitted executor"));
         }
         let endpoint = self
-            .config
             .upstreams
             .get(&registered.definition.service)
             .ok_or_else(|| Error::protocol("tool service has no configured upstream"))?;
@@ -121,14 +185,14 @@ impl Runtime {
             .as_deref()
             .map(config::secret)
             .transpose()?;
-        let arguments: Value =
-            serde_json::from_str(&task.arguments_json).map_err(Error::protocol)?;
+        let arguments = crate::arguments::resolve(self.data_dir, task, state)?;
         let attempt = if matches!(task.state, TaskState::Queued) {
             task.attempt.checked_add(1).ok_or(Error::Capacity)?
         } else {
             task.attempt
         };
         let operation_id = operation_id(&task.id, attempt);
+        let logical_operation_id = binding_operation_id(&self.manifest.binding(), &task.id)?;
         let request = protocol::mcp_request(
             json!(operation_id),
             "tools/call",
@@ -137,6 +201,7 @@ impl Runtime {
                 "arguments": arguments,
                 "_meta": {
                     "operation_id": operation_id,
+                    "logical_operation_id": logical_operation_id,
                     "task_id": task.id,
                     "attempt": attempt,
                     "caller": caller.to_string(),
@@ -165,12 +230,12 @@ impl Runtime {
         let expires_ms = match &task.state {
             TaskState::Queued => task.expires_ms,
             TaskState::Leased { lease } => {
-                if lease.executor != self.key.peer_id().to_string() {
+                if lease.executor != self.peer.to_string() {
                     return Err(Error::Denied);
                 }
                 lease.expires_ms
             }
-            TaskState::Running { lease } if lease.executor != self.key.peer_id().to_string() => {
+            TaskState::Running { lease } if lease.executor != self.peer.to_string() => {
                 return Err(Error::Denied);
             }
             TaskState::AwaitingApproval => {
@@ -190,7 +255,7 @@ impl Runtime {
     ) -> Result<()> {
         if let TaskState::Leased { lease } = &task.state {
             return if journal::journal::now_ms()? >= lease.expires_ms
-                || lease.executor == self.key.peer_id().to_string()
+                || lease.executor == self.peer.to_string()
             {
                 Ok(())
             } else {
@@ -212,8 +277,20 @@ impl Runtime {
         }
         Ok(Some(saved))
     }
+    pub(crate) fn saved_completion(&self, task: &Task) -> Result<Option<Action>> {
+        protocol::validate_digest(&task.id.0)?;
+        Ok(self
+            .saved(task)?
+            .and_then(|saved| saved.receipt)
+            .map(|receipt| Action::Complete {
+                task: task.id.clone(),
+                attempt: task.attempt,
+                receipt,
+            }))
+    }
+
     pub(crate) async fn execution_outcome(&self, id: &TaskId) -> Result<Value> {
-        let state = self.current_state(self.key.peer_id()).await?;
+        let state = self.state().await?;
         let task = state.domain.agentic.tasks.get(id).ok_or(Error::NotFound)?;
         let receipt = if matches!(
             task.state,
@@ -224,23 +301,25 @@ impl Runtime {
             None
         };
         let operation = (task.attempt > 0).then(|| operation_id(id, task.attempt));
-        Ok(json!({"task":task,"operation_id":operation,"saved_receipt":receipt}))
+        Ok(json!({
+            "task": task,
+            "operation_id": operation,
+            "logical_operation_id": binding_operation_id(&self.manifest.binding(), id)?,
+            "saved_receipt": receipt,
+        }))
     }
     pub(crate) async fn execute(&self, id: TaskId, caller: identity::PeerId) -> Result<()> {
-        let _guard = self.execution.lock().await;
+        let _guard = match self.backend {
+            Backend::Voter(host) => Some(host.lock_execution(&id).await),
+            Backend::Member(_) => None, // The supervisor reserves each task ID exclusively.
+        };
         self.commit(Action::Tick).await?;
-        let mut state = self.current_state(self.key.peer_id()).await?;
+        let mut state = self.state().await?;
         let task = state.domain.agentic.tasks.get(&id).ok_or(Error::NotFound)?;
         let prepared = self.preflight(task, &state.domain.agentic, caller)?;
         if matches!(task.state, TaskState::Running { .. }) {
-            if let Some(receipt) = self.saved(task)?.and_then(|saved| saved.receipt) {
-                return self
-                    .commit(Action::Complete {
-                        task: id,
-                        attempt: task.attempt,
-                        receipt,
-                    })
-                    .await;
+            if let Some(action) = self.saved_completion(task)? {
+                return self.commit(action).await;
             }
             return self
                 .commit(Action::Uncertain {
@@ -252,6 +331,17 @@ impl Runtime {
         }
         let Some(prepared) = prepared else {
             return Ok(());
+        };
+        // Only new effects consume capacity. Saved receipts can still be
+        // reconciled while a host is draining or its telemetry is stale.
+        let function = self.policy.function(&task.tool);
+        let _slot = match self.backend {
+            Backend::Voter(host) => Some(host.reserve(function).await?),
+            Backend::Member(worker) => Some(
+                worker
+                    .admission
+                    .reserve(self.policy.sample().await, function)?,
+            ),
         };
         let attempt = prepared.attempt;
         let operation = operation_id(&id, attempt);
@@ -272,11 +362,11 @@ impl Runtime {
             })
             .await?;
         }
-        state = self.current_state(self.key.peer_id()).await?;
+        state = self.state().await?;
         let task = state.domain.agentic.tasks.get(&id).ok_or(Error::NotFound)?;
         let lease = match &task.state {
             TaskState::Leased { lease }
-                if lease.executor == self.key.peer_id().to_string() && lease.attempt == attempt =>
+                if lease.executor == self.peer.to_string() && lease.attempt == attempt =>
             {
                 lease.clone()
             }
@@ -301,7 +391,7 @@ impl Runtime {
             let mut call = self
                 .http
                 .post(prepared.url)
-                .timeout(std::time::Duration::from_millis(prepared.timing.timeout_ms))
+                .timeout(Duration::from_millis(prepared.timing.timeout_ms))
                 .header("Idempotency-Key", operation)
                 .header("Accept", "application/json, text/event-stream")
                 .header("MCP-Protocol-Version", protocol::MCP_PROTOCOL_VERSION)
